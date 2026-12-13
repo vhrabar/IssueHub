@@ -146,9 +146,14 @@ internal class IssueFilterBar(
     private fun authorLink() =
         choiceLink(
             name = IssueHubBundle["filter.author"],
-            choices = { options.authors.map { Choice(it, it) } },
+            choices = {
+                val me = options.currentUser
+                withCurrentUserFirst(options.authors, me).map { login ->
+                    Choice(if (login == me) IssueHubBundle["filter.author.me"] else login, login)
+                }
+            },
             selected = { query.author },
-            display = { it },
+            display = ::authorText,
             onSelect = { picked -> updateQuery { it.copy(author = picked) } },
         )
 
@@ -313,6 +318,9 @@ internal class IssueFilterBar(
             IssueStateFilter.ALL -> IssueHubBundle["filter.state.all"]
         }
 
+    private fun authorText(login: String): String =
+        if (login.equals(options.currentUser, ignoreCase = true)) IssueHubBundle["filter.author.me.short"] else login
+
     private fun assigneeText(filter: AssigneeFilter): String =
         when (filter) {
             AssigneeFilter.Unassigned -> {
@@ -360,4 +368,19 @@ internal class IssueFilterBar(
     private companion object {
         const val SEARCH_DEBOUNCE_MS = 400
     }
+}
+
+/**
+ * [logins] for a people dropdown, with [me] moved to the front.
+ *
+ * [me] is offered even when [logins] doesn't hold it: the lists come from the repository's
+ * collaborators, and an outside contributor still opens issues. Matching ignores
+ * case, as GitHub logins do, and the result carries [me] as given, so callers can spot it with `==`.
+ */
+internal fun withCurrentUserFirst(
+    logins: List<String>,
+    me: String?,
+): List<String> {
+    if (me.isNullOrBlank()) return logins
+    return listOf(me) + logins.filterNot { it.equals(me, ignoreCase = true) }
 }
