@@ -145,6 +145,7 @@ internal fun hasNextPage(link: String?): Boolean =
 /** REST client based on teh the JDK [HttpClient] */
 internal class GitHubClient(
     private val baseUrl: String = "https://api.github.com",
+    private val conditionalCache: ConditionalCache = ConditionalCache(),
 ) {
     private val http: HttpClient =
         HttpClient
@@ -412,8 +413,13 @@ internal class GitHubClient(
     ): T = decode(getResponse(uri, token, accept).body())
 
     /**
-     * The whole response, for the one call that cares about a header rather than the body: what a
-     * token is allowed to do is in `X-OAuth-Scopes`, not in any JSON GitHub sends back.
+     * The whole response, for the calls that care about a header rather than the body: whether
+     * more pages follow is in `Link`, and what a token is allowed to do is in `X-OAuth-Scopes`.
+     *
+     * Every GET is conditional: when an earlier answer to the same request carried an `ETag`, GitHub
+     * is asked whether it changed, and a `304 Not Modified` hands back that earlier answer. An
+     * unchanged refresh then costs no rate limit, and its rows compare equal to those on screen, so
+     * the list isn't redrawn either.
      */
     private suspend fun getResponse(
         uri: URI,
@@ -421,6 +427,8 @@ internal class GitHubClient(
         accept: String = ACCEPT_JSON,
     ): HttpResponse<String> =
         withContext(Dispatchers.IO) {
+            val key = ConditionalCache.key(uri, accept, token)
+            val cached = conditionalCache.get(key)
             val requestBuilder =
                 HttpRequest
                     .newBuilder(uri)
@@ -431,13 +439,19 @@ internal class GitHubClient(
             if (!token.isNullOrBlank()) {
                 requestBuilder.header("Authorization", "Bearer $token")
             }
+            cached?.let(ConditionalCache::etagOf)?.let { requestBuilder.header(ConditionalCache.IF_NONE_MATCH_HEADER, it) }
 
             val response = send(requestBuilder.build())
+            if (response.statusCode() == HTTP_NOT_MODIFIED && cached != null) {
+                return@withContext cached
+            }
             if (response.statusCode() !in 200..299) {
+                conditionalCache.remove(key)
                 thisLogger().warn("GET:GitHub API returned ${response.statusCode()} for ${uri.path}")
                 throw failure(response)
             }
 
+            conditionalCache.store(key, response)
             response
         }
 
@@ -533,6 +547,8 @@ internal class GitHubClient(
 
         /** Where GitHub says whether more pages follow; RFC 8288 format. */
         const val LINK_HEADER = "Link"
+
+        const val HTTP_NOT_MODIFIED = 304
 
         /** Filter dropdowns list every value at once; GitHub caps a page at 100. */
         const val OPTIONS_PER_PAGE = 100

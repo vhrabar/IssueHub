@@ -15,6 +15,10 @@
 - The issue list stays on screen while it reloads, and the footer shows when it was last updated. If the reload fails because GitHub can't be reached or the rate limit is hit, the rows stay, with the reason and **Retry** above them. The last result is kept in memory only, so it doesn't survive restarting the IDE.
 - **Refresh the issue list automatically** under **Settings | Tools | IssueHub**, off by default, every 5, 15 or 30 minutes for all projects. It only runs while the tool window is visible and only the first page is loaded, waits out a rate limit, and keeps your selection and scroll position.
 
+### Changed
+
+- Every read from GitHub asks whether the answer changed since the last time, so refreshing an issue list or reopening an issue that hasn't changed no longer counts against the rate limit, and the list isn't redrawn. These earlier answers are kept in memory only, per account.
+
 ## [0.2.1] - 2026-11-04
 
 ### Fixed
