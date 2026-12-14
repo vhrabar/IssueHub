@@ -33,6 +33,20 @@ repository from a dedicated tool window, without leaving your editor.
 
 <!-- Plugin description end -->
 
+## Screenshots
+
+**Issue list** with search, filters and sorting:
+
+<img src="https://raw.githubusercontent.com/vhrabar/IssueHub/main/assets/screenshot-list.png" alt="IssueHub issue list with filters" width="480">
+
+**Issue tab** with the rendered thread and GitHub's sidebar sections:
+
+<img src="https://raw.githubusercontent.com/vhrabar/IssueHub/main/assets/screenshot-issue.png" alt="An issue opened in an editor tab, with its sidebar" width="800">
+
+**Accounts** under Settings | Tools | IssueHub:
+
+<img src="https://raw.githubusercontent.com/vhrabar/IssueHub/main/assets/screenshot-settings.png" alt="IssueHub accounts settings page" width="560">
+
 ## Usage (Alpha)
 
 1. Open a project whose Git remote points at a GitHub repository, IssueHub reads the repo from
@@ -102,6 +116,11 @@ instead of guessing.
 
   Download the [latest release](https://github.com/vhrabar/IssueHub/releases/latest) and install it manually using
   <kbd>Settings/Preferences</kbd> > <kbd>Plugins</kbd> > <kbd>⚙️</kbd> > <kbd>Install plugin from disk...</kbd>
+
+## Contributing
+
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers building the plugin,
+how the code is laid out, and how to add support for another issue tracker.
 
 ## License
 This project is licensed under the Apache License v2 - see the [LICENSE](LICENSE) file for details
