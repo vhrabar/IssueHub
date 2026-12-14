@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Added
 
 - The issue list loads a page at a time instead of stopping at the first 50. A footer under the list shows how many issues are loaded, out of how many match when GitHub reports a total, and a **Load more** link fetches the next page. Issues filed in the meantime don't show up twice, and if a page fails to load, the rows already shown stay and the footer offers **Retry**.
@@ -140,7 +142,8 @@
 
 - Verified against IntelliJ Platform 2025.2 through 2026.2
 
-[Unreleased]: https://github.com/vhrabar/IssueHub/compare/0.2.1...HEAD
+[Unreleased]: https://github.com/vhrabar/IssueHub/compare/0.3.0...HEAD
+[0.3.0]: https://github.com/vhrabar/IssueHub/compare/0.2.1...0.3.0
 [0.2.1]: https://github.com/vhrabar/IssueHub/compare/0.2.0...0.2.1
 [0.2.0]: https://github.com/vhrabar/IssueHub/compare/0.1.1...0.2.0
 [0.1.1]: https://github.com/vhrabar/IssueHub/compare/0.1.0...0.1.1
