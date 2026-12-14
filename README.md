@@ -33,6 +33,20 @@ repository from a dedicated tool window, without leaving your editor.
 
 <!-- Plugin description end -->
 
+## Screenshots
+
+**Issue list** with search, filters and sorting:
+
+<img src="https://raw.githubusercontent.com/vhrabar/IssueHub/main/assets/screenshot-list.png" alt="IssueHub issue list with filters" width="480">
+
+**Issue tab** with the rendered thread and GitHub's sidebar sections:
+
+<img src="https://raw.githubusercontent.com/vhrabar/IssueHub/main/assets/screenshot-issue.png" alt="An issue opened in an editor tab, with its sidebar" width="800">
+
+**Accounts** under Settings | Tools | IssueHub:
+
+<img src="https://raw.githubusercontent.com/vhrabar/IssueHub/main/assets/screenshot-settings.png" alt="IssueHub accounts settings page" width="560">
+
 ## Usage (Alpha)
 
 1. Open a project whose Git remote points at a GitHub repository, IssueHub reads the repo from
@@ -55,7 +69,12 @@ repository from a dedicated tool window, without leaving your editor.
    that will close the issue, marked open, draft, merged or closed, and the branches opened for it.
    Drag the divider to resize the sidebar; the IDE remembers where you left it.
 7. Use the search field and the **State / Author / Assignee / Label / Milestone / Sort** dropdowns to
-   narrow the list; **Reset** clears everything back to open issues, newest first.
+   narrow the list; **Reset** clears everything back to open issues, newest first. **Assignee** offers
+   **Assigned to me** once your account's login is known, and **Sort** includes the issue number.
+
+The list stays on screen while it reloads, and when GitHub can't be reached the last result stays
+with a **Retry** link above it. **Settings | Tools | IssueHub** can also refresh it automatically, for
+every project; that only runs while the tool window is visible and only the first page is loaded.
 
 Filtering and sorting run on GitHub's side, so the results are the whole repository's issues, not
 just the ones already on screen. Typing in the search field uses GitHub's search endpoint, which is
@@ -97,6 +116,11 @@ instead of guessing.
 
   Download the [latest release](https://github.com/vhrabar/IssueHub/releases/latest) and install it manually using
   <kbd>Settings/Preferences</kbd> > <kbd>Plugins</kbd> > <kbd>⚙️</kbd> > <kbd>Install plugin from disk...</kbd>
+
+## Contributing
+
+Bug reports and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers building the plugin,
+how the code is laid out, and how to add support for another issue tracker.
 
 ## License
 This project is licensed under the Apache License v2 - see the [LICENSE](LICENSE) file for details

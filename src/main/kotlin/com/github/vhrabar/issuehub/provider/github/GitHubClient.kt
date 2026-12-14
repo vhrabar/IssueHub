@@ -6,8 +6,10 @@ import com.github.vhrabar.issuehub.model.IssueSortDirection
 import com.github.vhrabar.issuehub.model.IssueSortField
 import com.github.vhrabar.issuehub.model.IssueStateFilter
 import com.github.vhrabar.issuehub.model.MilestoneFilter
+import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
 import com.intellij.openapi.diagnostic.thisLogger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -15,20 +17,100 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import org.jetbrains.annotations.VisibleForTesting
+import java.io.IOException
 import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Duration
+import java.time.Instant
 import kotlin.collections.filterNot
+import kotlin.time.Duration.Companion.seconds
 
 class GitHubApiException(
     message: String,
     /** The HTTP status GitHub answered with; null when the request never got that far. */
     val status: Int? = null,
+    /** When GitHub will answer again; set only when the refusal was a rate limit. */
+    val rateLimitResetAt: Instant? = null,
 ) : Exception(message)
+
+/**
+ * When a refused request may be retried, or null when the refusal wasn't a rate limit.
+ *
+ * GitHub answers an exhausted allowance with 403 or 429 and `X-RateLimit-Remaining: 0`, and a
+ * secondary limit (too many requests too fast) with `Retry-After`, or with neither header and only
+ * a message saying so. A plain 403 is a permission problem, which retrying won't fix.
+ */
+internal fun rateLimitResetAt(
+    status: Int,
+    header: (String) -> String?,
+    body: String,
+    now: Instant,
+): Instant? {
+    if (status != 403 && status != 429) return null
+    header("Retry-After")?.trim()?.toLongOrNull()?.let { return now.plusSeconds(it) }
+    val exhausted = header("X-RateLimit-Remaining")?.trim() == "0"
+    if (exhausted) {
+        header("X-RateLimit-Reset")?.trim()?.toLongOrNull()?.let { return Instant.ofEpochSecond(it) }
+    }
+    return if (exhausted || status == 429 || body.contains("rate limit", ignoreCase = true)) {
+        // GitHub's advice when it names no time: wait at least a minute.
+        now.plusSeconds(60)
+    } else {
+        null
+    }
+}
+
+/**
+ * What a request that never got an HTTP answer ran into, worded for the tool window.
+ *
+ * The JDK client reports a timeout as [HttpTimeoutException] (connect timeouts included, as its
+ * subclass), and everything else, from a refused connection to a host name that didn't resolve,
+ * as some other [IOException], often with the real reason only in its cause. None of those is
+ * worth telling apart for the user: the server can't be reached, and retrying later may help.
+ */
+internal fun classifyNetworkFailure(
+    error: IOException,
+    host: String?,
+): NetworkUnavailableException {
+    val server = host ?: "GitHub"
+    return if (error is HttpTimeoutException) {
+        NetworkUnavailableException(NetworkUnavailableException.Kind.TIMEOUT, host, "$server didn't answer in time.", error)
+    } else {
+        NetworkUnavailableException(
+            NetworkUnavailableException.Kind.OFFLINE,
+            host,
+            "Couldn't reach $server. Check your network connection.",
+            error,
+        )
+    }
+}
+
+/** How many times a request is sent before a transient failure is given up on: once, plus two retries. */
+internal const val MAX_ATTEMPTS = 2
+
+/** The pause before the retry; long enough for a proxy or load balancer hiccup to clear. */
+internal val RETRY_DELAY = 2.seconds
+
+/**
+ * Whether a request that ended with [status], or never got an answer because of [failure], is
+ * worth sending again.
+ *
+ * Only failures that say nothing about the request itself qualify: a gateway that couldn't reach
+ * GitHub (502, 504), GitHub briefly unavailable (503), or no answer in time. Being offline isn't
+ * retried, since a second later the network is just as gone, and neither is any 4xx: a rate limit,
+ * a bad token or a missing repository won't change by asking again.
+ */
+internal fun isTransient(
+    status: Int?,
+    failure: NetworkUnavailableException? = null,
+): Boolean = failure?.kind == NetworkUnavailableException.Kind.TIMEOUT || status in TRANSIENT_STATUSES
+
+private val TRANSIENT_STATUSES = setOf(502, 503, 504)
 
 /** The account behind a token, as `/user` and its headers describe it. */
 internal data class GitHubViewer(
@@ -40,9 +122,30 @@ internal data class GitHubViewer(
 /** `X-OAuth-Scopes` is a comma-separated list, and empty for a token that was granted none. */
 internal fun parseScopes(header: String): List<String> = header.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
+/** One page of issues, with pull requests already dropped. */
+internal data class GitHubIssuePage(
+    val issues: List<GitHubIssueDto>,
+    val hasNext: Boolean,
+    /** Only the search endpoint counts its matches; the plain issue list doesn't. */
+    val totalCount: Int? = null,
+)
+
+/**
+ * Whether a `Link` header points at a further page.
+ *
+ * GitHub lists `next`, `last`, `first` and `prev` as needed, each as `<url>; rel="name"`, and leaves
+ * the header out entirely when everything fit on one page.
+ */
+internal fun hasNextPage(link: String?): Boolean =
+    link
+        ?.split(",")
+        .orEmpty()
+        .any { part -> part.substringAfter(";", "").split(";").any { it.trim() == "rel=\"next\"" } }
+
 /** REST client based on teh the JDK [HttpClient] */
 internal class GitHubClient(
     private val baseUrl: String = "https://api.github.com",
+    private val conditionalCache: ConditionalCache = ConditionalCache(),
 ) {
     private val http: HttpClient =
         HttpClient
@@ -59,19 +162,25 @@ internal class GitHubClient(
     /**
      * Free-text search needs `/search/issues`; every other filter is expressible on the plain
      * issue list, which has the far more generous rate limit, so text decides the route.
+     *
+     * Both endpoints say whether more pages follow in the `Link` header, which is the only reliable
+     * signal: the issue list counts pull requests towards `per_page` and they are dropped here.
      */
     suspend fun fetchIssues(
         repo: RepoCoordinates,
         token: String?,
         query: IssueQuery,
-    ): List<GitHubIssueDto> {
-        val issues =
-            if (query.text.isBlank()) {
-                get(listIssuesUri(repo, query), token) { json.decodeFromString<List<GitHubIssueDto>>(it) }
-            } else {
-                get(searchIssuesUri(repo, query), token) { json.decodeFromString<GitHubSearchResultDto>(it).items }
-            }
-        return issues.filterNot { it.isPullRequest }
+    ): GitHubIssuePage {
+        val search = query.text.isNotBlank()
+        val response = getResponse(if (search) searchIssuesUri(repo, query) else listIssuesUri(repo, query), token)
+        val hasNext = hasNextPage(response.headers().firstValue(LINK_HEADER).orElse(null))
+        return if (search) {
+            val result = json.decodeFromString<GitHubSearchResultDto>(response.body())
+            GitHubIssuePage(result.items.filterNot { it.isPullRequest }, hasNext, result.totalCount)
+        } else {
+            val issues = json.decodeFromString<List<GitHubIssueDto>>(response.body())
+            GitHubIssuePage(issues.filterNot { it.isPullRequest }, hasNext)
+        }
     }
 
     /**
@@ -246,6 +355,7 @@ internal class GitHubClient(
                 add("sort" to query.sortField.apiParam())
                 add("direction" to query.sortDirection.apiParam())
                 add("per_page" to query.limit.toString())
+                add("page" to query.page.toString())
                 if (query.labels.isNotEmpty()) add("labels" to query.labels.joinToString(","))
                 query.author?.let { add("creator" to it) }
                 when (val assignee = query.assignee) {
@@ -290,7 +400,8 @@ internal class GitHubClient(
             "q=${encode(terms.joinToString(" "))}" +
                 "&sort=${query.sortField.apiParam()}" +
                 "&order=${query.sortDirection.apiParam()}" +
-                "&per_page=${query.limit}"
+                "&per_page=${query.limit}" +
+                "&page=${query.page}"
         return URI.create("$baseUrl/search/issues?$params")
     }
 
@@ -302,8 +413,13 @@ internal class GitHubClient(
     ): T = decode(getResponse(uri, token, accept).body())
 
     /**
-     * The whole response, for the one call that cares about a header rather than the body: what a
-     * token is allowed to do is in `X-OAuth-Scopes`, not in any JSON GitHub sends back.
+     * The whole response, for the calls that care about a header rather than the body: whether
+     * more pages follow is in `Link`, and what a token is allowed to do is in `X-OAuth-Scopes`.
+     *
+     * Every GET is conditional: when an earlier answer to the same request carried an `ETag`, GitHub
+     * is asked whether it changed, and a `304 Not Modified` hands back that earlier answer. An
+     * unchanged refresh then costs no rate limit, and its rows compare equal to those on screen, so
+     * the list isn't redrawn either.
      */
     private suspend fun getResponse(
         uri: URI,
@@ -311,6 +427,8 @@ internal class GitHubClient(
         accept: String = ACCEPT_JSON,
     ): HttpResponse<String> =
         withContext(Dispatchers.IO) {
+            val key = ConditionalCache.key(uri, accept, token)
+            val cached = conditionalCache.get(key)
             val requestBuilder =
                 HttpRequest
                     .newBuilder(uri)
@@ -321,13 +439,19 @@ internal class GitHubClient(
             if (!token.isNullOrBlank()) {
                 requestBuilder.header("Authorization", "Bearer $token")
             }
+            cached?.let(ConditionalCache::etagOf)?.let { requestBuilder.header(ConditionalCache.IF_NONE_MATCH_HEADER, it) }
 
-            val response = http.send(requestBuilder.build(), HttpResponse.BodyHandlers.ofString())
+            val response = send(requestBuilder.build())
+            if (response.statusCode() == HTTP_NOT_MODIFIED && cached != null) {
+                return@withContext cached
+            }
             if (response.statusCode() !in 200..299) {
+                conditionalCache.remove(key)
                 thisLogger().warn("GET:GitHub API returned ${response.statusCode()} for ${uri.path}")
-                throw GitHubApiException(describeError(response.statusCode()), response.statusCode())
+                throw failure(response)
             }
 
+            conditionalCache.store(key, response)
             response
         }
 
@@ -350,19 +474,63 @@ internal class GitHubClient(
                     .POST(HttpRequest.BodyPublishers.ofString(body))
                     .build()
 
-            val response = http.send(request, HttpResponse.BodyHandlers.ofString())
+            val response = send(request)
             if (response.statusCode() !in 200..299) {
                 thisLogger().warn("POST:GitHub API returned ${response.statusCode()} for ${uri.path}")
-                throw GitHubApiException(describeError(response.statusCode()), response.statusCode())
+                throw failure(response)
             }
 
             decode(response.body())
         }
 
+    /**
+     * Sends [request], turning a failure to reach the server into [NetworkUnavailableException],
+     * and sends it once more after [RETRY_DELAY] when the first try failed in a way [isTransient]
+     * says may clear by itself. Every request here only reads, GraphQL's POSTs included, so sending
+     * one twice is harmless.
+     */
+    private suspend fun send(request: HttpRequest): HttpResponse<String> {
+        var attempt = 1
+        while (true) {
+            val response =
+                try {
+                    // Callers already run on IO; saying so here too keeps the blocking send off any
+                    // other dispatcher should one ever call this directly. Same-dispatcher switches are free.
+                    withContext(Dispatchers.IO) { http.send(request, HttpResponse.BodyHandlers.ofString()) }
+                } catch (e: IOException) {
+                    val failure = classifyNetworkFailure(e, request.uri().host)
+                    thisLogger().info("${request.method()}:GitHub unreachable for ${request.uri().path} (attempt $attempt): $e")
+                    if (attempt < MAX_ATTEMPTS && isTransient(null, failure)) {
+                        attempt++
+                        delay(RETRY_DELAY)
+                        continue
+                    }
+                    throw failure
+                }
+            if (attempt < MAX_ATTEMPTS && isTransient(response.statusCode())) {
+                thisLogger().info("${request.method()}:GitHub answered ${response.statusCode()} for ${request.uri().path}, retrying")
+                attempt++
+                delay(RETRY_DELAY)
+                continue
+            }
+            return response
+        }
+    }
+
+    private fun failure(response: HttpResponse<String>): GitHubApiException {
+        val status = response.statusCode()
+        val resetAt = rateLimitResetAt(status, { response.headers().firstValue(it).orElse(null) }, response.body(), Instant.now())
+        return if (resetAt != null) {
+            GitHubApiException("GitHub rate limit exceeded ($status).", status, resetAt)
+        } else {
+            GitHubApiException(describeError(status), status)
+        }
+    }
+
     private fun describeError(status: Int): String =
         when (status) {
             401 -> "Authentication failed (401). Check your GitHub token."
-            403 -> "Access forbidden or rate limit exceeded (403)."
+            403 -> "Access forbidden (403). Check the token's access to this repository."
             404 -> "Repository not found (404). Check the owner/name and token scope."
             422 -> "GitHub rejected the search query (422)."
             else -> "GitHub API request failed with status $status."
@@ -376,6 +544,11 @@ internal class GitHubClient(
 
         /** Where GitHub lists what a classic token was granted; absent for fine-grained ones. */
         const val SCOPES_HEADER = "X-OAuth-Scopes"
+
+        /** Where GitHub says whether more pages follow; RFC 8288 format. */
+        const val LINK_HEADER = "Link"
+
+        const val HTTP_NOT_MODIFIED = 304
 
         /** Filter dropdowns list every value at once; GitHub caps a page at 100. */
         const val OPTIONS_PER_PAGE = 100
@@ -469,6 +642,7 @@ internal class GitHubClient(
                 IssueSortField.CREATED -> "created"
                 IssueSortField.UPDATED -> "updated"
                 IssueSortField.COMMENTS -> "comments"
+                IssueSortField.NUMBER -> "created"
             }
 
         fun IssueSortDirection.apiParam(): String =

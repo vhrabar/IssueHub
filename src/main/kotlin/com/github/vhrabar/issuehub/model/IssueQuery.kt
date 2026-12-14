@@ -4,7 +4,7 @@ package com.github.vhrabar.issuehub.model
 enum class IssueStateFilter { OPEN, CLOSED, ALL }
 
 /** The field a result list is ordered by. */
-enum class IssueSortField { CREATED, UPDATED, COMMENTS }
+enum class IssueSortField { CREATED, UPDATED, COMMENTS, NUMBER }
 
 enum class IssueSortDirection { ASC, DESC }
 
@@ -42,6 +42,8 @@ data class IssueQuery(
     val sortField: IssueSortField = IssueSortField.CREATED,
     val sortDirection: IssueSortDirection = IssueSortDirection.DESC,
     val limit: Int = 50,
+    /** 1-based; each page holds up to [limit] issues. */
+    val page: Int = 1,
 ) {
     /** True when the query narrows the result set beyond the default "all open issues" view. */
     val isFiltered: Boolean
@@ -55,6 +57,20 @@ data class IssueQuery(
 }
 
 /**
+ * One page of a query's results.
+ *
+ * [hasMore] comes from the provider rather than from comparing [issues] with the page size: a
+ * provider may drop entries after fetching (GitHub's issue list also returns pull requests), so a
+ * short page doesn't mean the last one.
+ */
+data class IssuePage(
+    val issues: List<Issue>,
+    val hasMore: Boolean = false,
+    /** Every match across all pages, when the provider reports it. */
+    val totalCount: Int? = null,
+)
+
+/**
  * The values a user can pick from in the filter UI, as reported by the provider.
  *
  * Any list may be empty: providers that cannot enumerate a dimension (or whose token lacks the
@@ -65,6 +81,8 @@ data class IssueFilterOptions(
     val assignees: List<String> = emptyList(),
     val milestones: List<IssueMilestone> = emptyList(),
     val authors: List<String> = emptyList(),
+    /** The login of the account reading the repository, when known, for an "assigned to me" choice. */
+    val currentUser: String? = null,
 ) {
     /** Union with [other], de-duplicated and alphabetically ordered. */
     fun mergedWith(other: IssueFilterOptions): IssueFilterOptions =
@@ -73,6 +91,7 @@ data class IssueFilterOptions(
             assignees = (assignees + other.assignees).distinct().sortedBy(String::lowercase),
             milestones = (milestones + other.milestones).distinctBy { it.number }.sortedBy { it.title.lowercase() },
             authors = (authors + other.authors).distinct().sortedBy(String::lowercase),
+            currentUser = currentUser ?: other.currentUser,
         )
 }
 

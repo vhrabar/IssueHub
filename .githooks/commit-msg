@@ -1,0 +1,22 @@
+#!/bin/sh
+# Checks the first line of a commit message against the project's style:
+#   type(optional-scope): description
+# A feat or fix without an issue number, e.g. "feat: add created-by-me filter #52", gets a reminder
+# but still goes through.
+# Skip for one commit: git commit --no-verify
+
+subject=$(head -n 1 "$1")
+
+case "$subject" in
+    Merge\ * | Revert\ * | fixup!\ * | squash!\ * | amend!\ *) exit 0 ;;
+esac
+
+if ! printf '%s\n' "$subject" | grep -qE '^(feat|fix|docs|chore|refactor|test|perf|build|ci|style|release)(\([^)]+\))?!?: .+'; then
+    echo "commit-msg: the first line should look like \"feat: description #52\" or \"docs(changelog): description\"." >&2
+    echo "commit-msg: allowed types: feat fix docs chore refactor test perf build ci style release" >&2
+    exit 1
+fi
+
+if printf '%s\n' "$subject" | grep -qE '^(feat|fix)(\(|!|:)' && ! printf '%s\n' "$subject" | grep -qE '#[0-9]+'; then
+    echo "commit-msg: reminder: feat and fix commits usually end with the issue number, e.g. \"fix: handle 304 responses #51\"." >&2
+fi

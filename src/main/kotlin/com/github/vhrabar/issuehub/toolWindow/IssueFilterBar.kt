@@ -110,6 +110,7 @@ internal class IssueFilterBar(
     /** Replaces the values offered by the dropdowns; the current selection is left untouched. */
     fun setOptions(options: IssueFilterOptions) {
         this.options = options
+        refreshLinks()
     }
 
     private fun scheduleSearch() {
@@ -145,9 +146,14 @@ internal class IssueFilterBar(
     private fun authorLink() =
         choiceLink(
             name = IssueHubBundle["filter.author"],
-            choices = { options.authors.map { Choice(it, it) } },
+            choices = {
+                val me = options.currentUser
+                withCurrentUserFirst(options.authors, me).map { login ->
+                    Choice(if (login == me) IssueHubBundle["filter.author.me"] else login, login)
+                }
+            },
             selected = { query.author },
-            display = { it },
+            display = ::authorText,
             onSelect = { picked -> updateQuery { it.copy(author = picked) } },
         )
 
@@ -155,8 +161,14 @@ internal class IssueFilterBar(
         choiceLink(
             name = IssueHubBundle["filter.assignee"],
             choices = {
-                listOf(Choice(IssueHubBundle["filter.assignee.unassigned"], AssigneeFilter.Unassigned as AssigneeFilter)) +
-                    options.assignees.map { Choice(it, AssigneeFilter.User(it)) }
+                val me = options.currentUser
+                buildList {
+                    me?.let { add(Choice(IssueHubBundle["filter.assignee.me"], AssigneeFilter.User(it))) }
+                    add(Choice(IssueHubBundle["filter.assignee.unassigned"], AssigneeFilter.Unassigned))
+                    options.assignees
+                        .filterNot { it.equals(me, ignoreCase = true) }
+                        .forEach { add(Choice(it, AssigneeFilter.User(it))) }
+                }
             },
             selected = { query.assignee },
             display = ::assigneeText,
@@ -306,10 +318,26 @@ internal class IssueFilterBar(
             IssueStateFilter.ALL -> IssueHubBundle["filter.state.all"]
         }
 
+    private fun authorText(login: String): String =
+        if (login.equals(options.currentUser, ignoreCase = true)) IssueHubBundle["filter.author.me.short"] else login
+
     private fun assigneeText(filter: AssigneeFilter): String =
         when (filter) {
-            AssigneeFilter.Unassigned -> IssueHubBundle["filter.assignee.unassigned"]
-            is AssigneeFilter.User -> filter.login
+            AssigneeFilter.Unassigned -> {
+                IssueHubBundle["filter.assignee.unassigned"]
+            }
+
+            is AssigneeFilter.User -> {
+                if (filter.login.equals(
+                        options.currentUser,
+                        ignoreCase = true,
+                    )
+                ) {
+                    IssueHubBundle["filter.assignee.me.short"]
+                } else {
+                    filter.login
+                }
+            }
         }
 
     private fun milestoneText(filter: MilestoneFilter): String =
@@ -323,6 +351,7 @@ internal class IssueFilterBar(
             IssueSortField.CREATED -> IssueHubBundle["filter.sort.created"]
             IssueSortField.UPDATED -> IssueHubBundle["filter.sort.updated"]
             IssueSortField.COMMENTS -> IssueHubBundle["filter.sort.comments"]
+            IssueSortField.NUMBER -> IssueHubBundle["filter.sort.number"]
         }
 
     private fun sortDirectionText(direction: IssueSortDirection): String =
@@ -339,4 +368,19 @@ internal class IssueFilterBar(
     private companion object {
         const val SEARCH_DEBOUNCE_MS = 400
     }
+}
+
+/**
+ * [logins] for a people dropdown, with [me] moved to the front.
+ *
+ * [me] is offered even when [logins] doesn't hold it: the lists come from the repository's
+ * collaborators, and an outside contributor still opens issues. Matching ignores
+ * case, as GitHub logins do, and the result carries [me] as given, so callers can spot it with `==`.
+ */
+internal fun withCurrentUserFirst(
+    logins: List<String>,
+    me: String?,
+): List<String> {
+    if (me.isNullOrBlank()) return logins
+    return listOf(me) + logins.filterNot { it.equals(me, ignoreCase = true) }
 }

@@ -20,7 +20,7 @@ class GitHubClientUriTest {
     @Test
     fun `default query asks for open issues, newest first`() {
         assertEquals(
-            "$BASE_URL/repos/octocat/hello-world/issues?state=open&sort=created&direction=desc&per_page=50",
+            "$BASE_URL/repos/octocat/hello-world/issues?state=open&sort=created&direction=desc&per_page=50&page=1",
             client.listIssuesUri(repo, IssueQuery()).toString(),
         )
     }
@@ -31,7 +31,7 @@ class GitHubClientUriTest {
 
         assertEquals(
             "$BASE_URL/repos/octocat/hello-world/issues" +
-                "?state=all&sort=comments&direction=asc&per_page=50" +
+                "?state=all&sort=comments&direction=asc&per_page=50&page=1" +
                 "&labels=bug%2Chelp+wanted&creator=octocat&assignee=none&milestone=3",
             uri.toString(),
         )
@@ -95,6 +95,15 @@ class GitHubClientUriTest {
             "https://github.enterprise.test/api/graphql",
             GitHubClient("https://github.enterprise.test/api/v3").graphQlUri().toString(),
         )
+    }
+
+    /** GitHub has no number sort, and creation order is the same order. */
+    @Test
+    fun `sorting by number asks for creation order`() {
+        val query = IssueQuery(sortField = IssueSortField.NUMBER, sortDirection = IssueSortDirection.ASC)
+
+        assertEquals("created", client.listIssuesUri(repo, query).decodedParam("sort"))
+        assertEquals("created", client.searchIssuesUri(repo, query).decodedParam("sort"))
     }
 
     private fun filtered() =
