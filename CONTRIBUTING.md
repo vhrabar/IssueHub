@@ -26,6 +26,8 @@ platform calls.
   number, for example `feat: add created-by-me filter to author dropdown #52`.
 - Add a line under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for every user-visible change, written
   for users of the plugin: say what they will see.
+- Turn on the repository's git hooks once per clone with `git config core.hooksPath .githooks`. They check
+  formatting and the commit message before each commit; `git commit --no-verify` skips them.
 
 ## How the code is laid out
 
