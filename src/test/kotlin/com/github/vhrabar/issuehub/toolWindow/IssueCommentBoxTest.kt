@@ -1,0 +1,195 @@
+package com.github.vhrabar.issuehub.toolWindow
+
+import com.github.vhrabar.issuehub.model.Issue
+import com.github.vhrabar.issuehub.model.IssueActor
+import com.github.vhrabar.issuehub.model.IssueDraft
+import com.github.vhrabar.issuehub.model.IssueFieldsChange
+import com.github.vhrabar.issuehub.model.IssuePage
+import com.github.vhrabar.issuehub.model.IssueQuery
+import com.github.vhrabar.issuehub.model.IssueState
+import com.github.vhrabar.issuehub.model.IssueStateChange
+import com.github.vhrabar.issuehub.model.IssueTimelineItem
+import com.github.vhrabar.issuehub.model.IssueUpdate
+import com.github.vhrabar.issuehub.provider.IssueProvider
+import com.github.vhrabar.issuehub.provider.IssueWriter
+import com.github.vhrabar.issuehub.provider.WriteAccess
+import com.github.vhrabar.issuehub.provider.WriteForbiddenException
+import com.intellij.openapi.project.Project
+import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import java.util.concurrent.CopyOnWriteArrayList
+
+class IssueCommentBoxTest : BasePlatformTestCase() {
+    private val issue =
+        Issue(
+            id = 7,
+            displayNumber = "#7",
+            title = "T",
+            state = IssueState.OPEN,
+            commentCount = 2,
+            url = "https://github.com/octocat/hello/issues/7",
+            createdAt = "2026-01-01T00:00:00Z",
+            updatedAt = "2026-01-01T00:00:00Z",
+        )
+    private val comment = IssueTimelineItem.Comment(IssueActor("mona"), "2026-01-02T00:00:00Z", body = "Hi")
+
+    /** Answers every comment with [answer], or fails with it. */
+    private inner class Writer :
+        IssueProvider,
+        IssueWriter {
+        val posted = CopyOnWriteArrayList<String>()
+
+        @Volatile
+        var answer: Result<IssueTimelineItem.Comment> = Result.success(comment)
+
+        @Volatile
+        var access = WriteAccess.UNKNOWN
+
+        override val identifier = "test"
+        override val displayName = "Test"
+
+        override fun isApplicable(project: Project) = true
+
+        override fun sourceLabel(project: Project) = null
+
+        override suspend fun fetchIssues(
+            project: Project,
+            query: IssueQuery,
+        ) = IssuePage(emptyList())
+
+        override fun canWrite(project: Project) = access
+
+        override suspend fun addComment(
+            project: Project,
+            issue: Issue,
+            body: String,
+        ): IssueTimelineItem.Comment {
+            posted += body
+            return answer.getOrThrow()
+        }
+
+        override suspend fun setState(
+            project: Project,
+            issue: Issue,
+            change: IssueStateChange,
+        ) = error("not used")
+
+        override suspend fun updateFields(
+            project: Project,
+            issue: Issue,
+            change: IssueFieldsChange,
+        ) = error("not used")
+
+        override suspend fun createIssue(
+            project: Project,
+            draft: IssueDraft,
+        ) = error("not used")
+    }
+
+    private val writer = Writer()
+    private val drafts get() = IssueDrafts.getInstance(project)
+    private val updates = CopyOnWriteArrayList<IssueUpdate>()
+
+    override fun setUp() {
+        super.setUp()
+        project.messageBus.connect(testRootDisposable).subscribe(IssueChangeListener.TOPIC, IssueChangeListener { updates += it })
+    }
+
+    override fun tearDown() {
+        try {
+            drafts[issue.url] = ""
+        } finally {
+            super.tearDown()
+        }
+    }
+
+    private fun box(target: Issue = issue) = IssueCommentBox(project, { target }, { writer })
+
+    private fun IssueCommentBox.send(text: String) {
+        editor.text = text
+        submit()
+        PlatformTestUtil.waitWithEventsDispatching("the post didn't finish", { !isSending }, 10)
+    }
+
+    fun testAPostedCommentReachesTheThreadAndClearsTheDraft() {
+        val box = box()
+
+        box.send("Hi")
+
+        assertEquals(listOf("Hi"), writer.posted)
+        assertEquals("", box.editor.text)
+        assertEquals("", drafts[issue.url])
+        assertEquals(listOf(comment), updates.single().events)
+        assertEquals(3, updates.single().issue.commentCount)
+    }
+
+    fun testAFailedPostKeepsTheTextAndSaysWhy() {
+        writer.answer = Result.failure(IllegalStateException("Issue is locked."))
+        val box = box()
+
+        box.send("Hi")
+
+        assertEquals("Hi", box.editor.text)
+        assertEquals("Hi", drafts[issue.url])
+        assertEquals("Issue is locked.", box.errorText)
+        assertFalse(box.offersTokenPage)
+        assertEmpty(updates)
+    }
+
+    /** The text lives on after the tab: a new box for the same issue picks it up. */
+    fun testADraftOutlivesItsTab() {
+        box().editor.text = "Half written"
+
+        assertEquals("Half written", box().editor.text)
+        assertEquals("", box(issue.copy(url = "https://github.com/octocat/hello/issues/8")).editor.text)
+    }
+
+    fun testBlankTextIsNotSent() {
+        val box = box()
+
+        box.send("  \n ")
+
+        assertEmpty(writer.posted)
+    }
+
+    fun testARefusedTokenLinksToItsPageAndHidesOtherBoxes() {
+        val other = box(issue.copy(url = "https://github.com/octocat/hello/issues/8"))
+        project.messageBus.connect(testRootDisposable).subscribe(
+            IssueChangeListener.TOPIC,
+            object : IssueChangeListener {
+                override fun issueChanged(update: IssueUpdate) = Unit
+
+                override fun writeAccessChanged() = other.refreshAccess()
+            },
+        )
+        writer.answer = Result.failure(WriteForbiddenException("Needs Issues: Read and write.", "https://github.com/settings/x"))
+        val box = box()
+
+        writer.access = WriteAccess.DENIED
+        box.send("Hi")
+
+        assertTrue(box.offersTokenPage)
+        assertEquals("Hi", box.editor.text)
+        assertFalse(other.isVisible)
+        // The box that was refused stays, so the reason and the text are still on screen.
+        box.refreshAccess()
+        assertTrue(box.isVisible)
+    }
+
+    fun testNoBoxForAnAccountThatMayNotWrite() {
+        writer.access = WriteAccess.DENIED
+
+        assertFalse(box().isVisible)
+    }
+
+    /** A tab opened before an account was added gets the box once it is. */
+    fun testTheBoxAppearsOnceAnAccountMayWrite() {
+        writer.access = WriteAccess.DENIED
+        val box = box()
+
+        writer.access = WriteAccess.UNKNOWN
+        box.refreshAccess()
+
+        assertTrue(box.isVisible)
+    }
+}

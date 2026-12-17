@@ -9,7 +9,6 @@ package com.github.vhrabar.issuehub.provider
 class WriteForbiddenException(
     message: String,
     /** Where the user can change what the token may do. */
-    @Suppress("unused")
     val tokenPageUrl: String,
     cause: Throwable? = null,
 ) : Exception(message, cause)

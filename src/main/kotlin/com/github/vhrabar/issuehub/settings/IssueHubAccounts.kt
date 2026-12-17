@@ -2,6 +2,7 @@
 
 package com.github.vhrabar.issuehub.settings
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.BaseState
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.SimplePersistentStateComponent
@@ -60,7 +61,7 @@ class IssueHubAccounts : SimplePersistentStateComponent<AccountsState>(AccountsS
     ): IssueHubAccount {
         val account = IssueHubAccount(UUID.randomUUID().toString(), providerId, serverUrl, login, canWriteIssues)
         state.accounts.add(account.toEntry())
-        state.changed()
+        changed()
         IssueHubSecrets.setToken(account.id, token)
         return account
     }
@@ -72,12 +73,12 @@ class IssueHubAccounts : SimplePersistentStateComponent<AccountsState>(AccountsS
         entry.serverUrl = account.serverUrl
         entry.login = account.login
         entry.canWriteIssues = account.canWriteIssues?.toString()
-        state.changed()
+        changed()
     }
 
     fun remove(account: IssueHubAccount) {
         state.accounts.removeAll { it.id == account.id }
-        state.changed()
+        changed()
         IssueHubSecrets.setToken(account.id, null)
     }
 
@@ -98,6 +99,15 @@ class IssueHubAccounts : SimplePersistentStateComponent<AccountsState>(AccountsS
         val account = add(providerId, serverUrl, login = "", token = legacy)
         IssueHubSecrets.clearLegacyToken(providerId)
         return account
+    }
+
+    private fun changed() {
+        state.changed()
+        ApplicationManager
+            .getApplication()
+            .messageBus
+            .syncPublisher(AccountsListener.TOPIC)
+            .accountsChanged()
     }
 
     private fun AccountEntry.toAccount(): IssueHubAccount? =

@@ -6,6 +6,7 @@ import com.github.vhrabar.issuehub.model.IssueDetail
 import com.github.vhrabar.issuehub.model.IssueUpdate
 import com.github.vhrabar.issuehub.provider.IssueProvider
 import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
+import com.github.vhrabar.issuehub.settings.AccountsListener
 import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
@@ -80,6 +81,8 @@ internal class IssueDetailPanel(
             horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
             border = JBUI.Borders.empty()
         }
+    private val commentBox = IssueCommentBox(project, { issue }, { IssueProvider.firstApplicable(project) })
+
     private val cardLayout = CardLayout()
     private val center =
         JBPanel<JBPanel<*>>(cardLayout).apply {
@@ -90,7 +93,14 @@ internal class IssueDetailPanel(
                 },
                 STATUS_CARD,
             )
-            add(threadScroll, BODY_CARD)
+            add(
+                JBPanel<JBPanel<*>>(BorderLayout()).apply {
+                    // Below the scroll pane, not in the thread, which removes every child when it redraws.
+                    add(threadScroll, BorderLayout.CENTER)
+                    add(commentBox, BorderLayout.SOUTH)
+                },
+                BODY_CARD,
+            )
         }
 
     /** Guards against a slow reload landing after a newer one. */
@@ -124,7 +134,25 @@ internal class IssueDetailPanel(
         renderHeader()
         project.messageBus
             .connect(this)
-            .subscribe(IssueChangeListener.TOPIC, IssueChangeListener(::applyChange))
+            .subscribe(
+                IssueChangeListener.TOPIC,
+                object : IssueChangeListener {
+                    override fun issueChanged(update: IssueUpdate) = applyChange(update)
+
+                    override fun writeAccessChanged() = commentBox.refreshAccess()
+                },
+            )
+        ApplicationManager
+            .getApplication()
+            .messageBus
+            .connect(this)
+            .subscribe(
+                AccountsListener.TOPIC,
+                AccountsListener {
+                    // An account learns what its token may do while a list loads, off the EDT.
+                    ApplicationManager.getApplication().invokeLater({ commentBox.refreshAccess() }, { project.isDisposed })
+                },
+            )
         refresh()
     }
 
@@ -204,6 +232,8 @@ internal class IssueDetailPanel(
             ApplicationManager.getApplication().invokeLater {
                 if (id != requestId) return@invokeLater
                 loading = false
+                // The repository may have been named, or an account added, since the tab opened.
+                commentBox.refreshAccess()
                 result
                     .onSuccess { detail ->
                         detail?.issue?.let { issue = it }
