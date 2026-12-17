@@ -48,6 +48,12 @@ internal class ConditionalCache(
         entries.remove(key)
     }
 
+    /** Drops every entry whose key matches, whichever account it was read with. */
+    @Synchronized
+    fun removeIf(predicate: (Key) -> Boolean) {
+        entries.keys.removeIf(predicate)
+    }
+
     @get:Synchronized
     val size: Int get() = entries.size
 
