@@ -88,13 +88,22 @@ considerably.
 | **Public** | none, or any token | Reads without authentication (60 req/hr); any token, even one with **no scopes**, just raises the rate limit.                                            |
 | **Private** | fine-grained PAT | Repository access + **Issues: Read-only** (Metadata: Read is included automatically).                                                                    |
 | **Private** | classic PAT | `repo`: note this is the *only* classic scope that reads private repos, and it grants full read/write. Prefer a fine-grained token for read-only access. |
+| **Any**, to change issues | fine-grained PAT | Repository access + **Issues: Read and write**. |
+| **Any**, to change issues | classic PAT | `repo`, or `public_repo` if you only need public repositories. |
 | **Any**, for the sidebar's **Projects** and **Development** | fine-grained or classic | Both read GitHub's GraphQL API, which needs a token even on a public repo. Boards additionally need **Projects: Read-only** (fine-grained) or `read:project` (classic). |
 
-IssueHub only reads issues (for now), so it never needs write access. For private repos, prefer a
-fine-grained token with **Issues: Read-only** as classic tokens can't scope down to read-only. Once an
-account is saved, the accounts page lists the scopes its token actually carries and warns when
-`read:project` is missing; GitHub publishes no scopes for fine-grained tokens, so for those it says so
-instead of guessing.
+Browsing never needs write access, so a read-only token keeps working. To stay read-only on private
+repos, use a fine-grained token with **Issues: Read-only**, as classic tokens can't scope down to that.
+
+A token never allows more than your own role in the repository does: labels, assignees and milestones
+also need triage access or higher. Fine-grained tokens can only write to repositories that belong to you or
+to an organization you're a member of, so changing issues in someone else's public repository takes a classic token.
+
+The accounts page shows whether each account is **Read-only** or **Read & write**. GitHub publishes no
+scopes for fine-grained tokens, so those show **Write access is checked on first write** instead. If
+GitHub then refuses a change because of the token, IssueHub says which permission is missing and treats
+that repository as read-only until you restart the IDE or add the account again. When you add an account,
+the page also lists the scopes its token carries and warns if `read:project` is missing.
 
 ## Installation
 
