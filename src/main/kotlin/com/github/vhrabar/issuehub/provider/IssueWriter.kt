@@ -10,6 +10,7 @@ import com.intellij.openapi.project.Project
 
 /** Whether the account serving a project may change its issues. */
 enum class WriteAccess {
+    @Suppress("unused") // until token scopes are checked for write access, #66
     ALLOWED,
 
     /** The tracker doesn't say; only trying will tell. */

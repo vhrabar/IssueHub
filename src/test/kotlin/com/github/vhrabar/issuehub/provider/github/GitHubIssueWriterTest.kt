@@ -1,0 +1,240 @@
+package com.github.vhrabar.issuehub.provider.github
+
+import com.github.vhrabar.issuehub.model.Issue
+import com.github.vhrabar.issuehub.model.IssueActor
+import com.github.vhrabar.issuehub.model.IssueCloseReason
+import com.github.vhrabar.issuehub.model.IssueDraft
+import com.github.vhrabar.issuehub.model.IssueField
+import com.github.vhrabar.issuehub.model.IssueFieldsChange
+import com.github.vhrabar.issuehub.model.IssueLabel
+import com.github.vhrabar.issuehub.model.IssueMilestone
+import com.github.vhrabar.issuehub.model.IssueState
+import com.github.vhrabar.issuehub.model.IssueStateChange
+import com.github.vhrabar.issuehub.model.IssueTimelineItem
+import com.github.vhrabar.issuehub.model.MilestoneChange
+import com.github.vhrabar.issuehub.provider.AuthenticationRequiredException
+import com.github.vhrabar.issuehub.provider.IssueWriter
+import com.github.vhrabar.issuehub.provider.WriteAccess
+import com.github.vhrabar.issuehub.settings.IssueHubAccounts
+import com.github.vhrabar.issuehub.settings.IssueHubProjectSettings
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
+import java.net.InetSocketAddress
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
+
+/** Writes through the provider, against a local server standing in for an Enterprise install. */
+class GitHubIssueWriterTest : BasePlatformTestCase() {
+    private val accounts get() = IssueHubAccounts.getInstance()
+    private val settings get() = IssueHubProjectSettings.getInstance(project)
+    private val writer: IssueWriter = GitHubIssueProvider()
+
+    private lateinit var server: HttpServer
+    private val requests = CopyOnWriteArrayList<String>()
+
+    @Volatile
+    private var status = 200
+
+    @Volatile
+    private var answer = ""
+
+    override fun setUp() {
+        super.setUp()
+        server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            requests += "${exchange.requestMethod} ${exchange.requestURI.path}"
+            exchange.requestBody.readBytes()
+            val bytes = answer.toByteArray(StandardCharsets.UTF_8)
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+    }
+
+    override fun tearDown() {
+        try {
+            server.stop(0)
+            settings.repositoryOverride = null
+            accounts.accounts.forEach(accounts::remove)
+        } finally {
+            super.tearDown()
+        }
+    }
+
+    private fun signIn() {
+        accounts.add("github", "http://127.0.0.1:${server.address.port}", "mona", "secret")
+        settings.repositoryOverride = "127.0.0.1/octocat/hello-world"
+    }
+
+    private val issue =
+        Issue(
+            id = 7,
+            displayNumber = "#7",
+            title = "T",
+            state = IssueState.OPEN,
+            labels = listOf(IssueLabel("bug")),
+            assignees = listOf(IssueActor("hubot")),
+            milestone = IssueMilestone(1, "v1"),
+            url = "http://127.0.0.1/octocat/hello-world/issues/7",
+            createdAt = "2026-01-01T00:00:00Z",
+            updatedAt = "2026-01-01T00:00:00Z",
+        )
+
+    private fun issueJson(
+        state: String = "open",
+        extra: String = "",
+        labels: String = """[{"name":"bug"}]""",
+        assignees: String = """[{"login":"hubot"}]""",
+        milestone: String = """{"number":1,"title":"v1"}""",
+    ) = """{"number":7,"title":"T","state":"$state",$extra"labels":$labels,"assignees":$assignees,"milestone":$milestone,
+        "user":{"login":"mona","avatar_url":"https://a/mona"},"html_url":"http://127.0.0.1/octocat/hello-world/issues/7",
+        "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-02-02T00:00:00Z"}"""
+
+    fun testWritingNeedsAnAccount() {
+        settings.repositoryOverride = "octocat/hello-world"
+        assertEquals(WriteAccess.DENIED, writer.canWrite(project))
+
+        signIn()
+        assertEquals(WriteAccess.UNKNOWN, writer.canWrite(project))
+    }
+
+    fun testAWriteWithoutAnAccountAsksForOne() {
+        settings.repositoryOverride = "octocat/hello-world"
+
+        val error = runCatching { runBlocking { writer.createIssue(project, IssueDraft("T")) } }.exceptionOrNull()
+
+        assertEquals(AuthenticationRequiredException.Reason.MISSING, (error as AuthenticationRequiredException).reason)
+    }
+
+    fun testACommentComesBackAsStored() {
+        signIn()
+        status = 201
+        answer =
+            """{"user":{"login":"mona"},"created_at":"2026-02-02T00:00:00Z","body":"Hi","body_html":"<p>Hi</p>"}"""
+
+        val comment = runBlocking { writer.addComment(project, issue, "Hi") }
+
+        assertEquals("mona", comment.actor?.login)
+        assertEquals("<p>Hi</p>", comment.bodyHtml)
+        assertEquals(listOf("POST /repos/octocat/hello-world/issues/7/comments"), requests)
+    }
+
+    fun testClosingReportsTheNewStateAndItsHistoryEntry() {
+        signIn()
+        answer = issueJson(state = "closed", extra = """"state_reason":"not_planned",""")
+
+        val update = runBlocking { writer.setState(project, issue, IssueStateChange.Close(IssueCloseReason.NOT_PLANNED)) }
+
+        assertEquals(IssueState.CLOSED, update.issue.state)
+        assertEquals(
+            listOf(
+                IssueTimelineItem.StateChange(
+                    IssueActor("mona", "https://a/mona"),
+                    "2026-02-02T00:00:00Z",
+                    IssueState.CLOSED,
+                    "not_planned",
+                ),
+            ),
+            update.events,
+        )
+    }
+
+    fun testChangedFieldsBecomeHistoryEntries() {
+        signIn()
+        answer =
+            issueJson(
+                labels = """[{"name":"docs"}]""",
+                assignees = """[{"login":"mona"}]""",
+                milestone = """{"number":2,"title":"v2"}""",
+            )
+        val change =
+            IssueFieldsChange(setOf("docs"), setOf("mona"), MilestoneChange.Set(IssueMilestone(2, "v2")))
+
+        val update = runBlocking { writer.updateFields(project, issue, change) }
+
+        assertEmpty(update.ignoredFields)
+        assertEquals(
+            listOf("+docs", "-bug", "+mona", "-hubot", "-v1", "+v2"),
+            update.events.map {
+                when (it) {
+                    is IssueTimelineItem.LabelChange -> sign(it.added) + it.label.name
+                    is IssueTimelineItem.AssigneeChange -> sign(it.added) + it.assignee.login
+                    is IssueTimelineItem.MilestoneChange -> sign(it.added) + it.milestone.title
+                    else -> it.toString()
+                }
+            },
+        )
+    }
+
+    private fun sign(added: Boolean) = if (added) "+" else "-"
+
+    fun testFieldsGitHubSilentlyDroppedAreReported() {
+        signIn()
+        answer = issueJson()
+        val change = IssueFieldsChange(setOf("docs"), setOf("mona"), MilestoneChange.Clear)
+
+        val update = runBlocking { writer.updateFields(project, issue, change) }
+
+        assertEquals(setOf(IssueField.LABELS, IssueField.ASSIGNEES, IssueField.MILESTONE), update.ignoredFields)
+        assertEmpty(update.events)
+    }
+
+    fun testOnlyFieldsThatWereAskedForCanBeIgnored() {
+        signIn()
+        answer = issueJson()
+
+        val update = runBlocking { writer.updateFields(project, issue, IssueFieldsChange(labels = setOf("BUG"))) }
+
+        assertEmpty(update.ignoredFields)
+    }
+
+    fun testANewIssueReportsTheFieldsItWasFiledWithout() {
+        signIn()
+        status = 201
+        answer = issueJson(labels = "[]", assignees = "[]", milestone = "null")
+
+        val update = runBlocking { writer.createIssue(project, IssueDraft("T", labels = setOf("bug"))) }
+
+        assertEquals(7, update.issue.id)
+        assertEquals(setOf(IssueField.LABELS), update.ignoredFields)
+    }
+
+    fun testAnIssueFromAnotherRepositoryIsNeverWrittenTo() {
+        signIn()
+        settings.repositoryOverride = "127.0.0.1/octocat/other"
+
+        val error = runCatching { runBlocking { writer.addComment(project, issue, "Hi") } }.exceptionOrNull()
+
+        assertTrue(error.toString(), error?.message.orEmpty().startsWith("This issue isn't in octocat/other"))
+        assertEmpty(requests)
+    }
+
+    fun testTheRepositoryIsComparedByHostOwnerAndName() {
+        val repo = RepoCoordinates("octocat", "hello-world")
+
+        fun at(url: String) = issue.copy(url = url).isIn(repo)
+
+        assertTrue(at("https://github.com/octocat/hello-world/issues/7"))
+        assertTrue(at("https://github.com/Octocat/Hello-World/issues/7"))
+        assertFalse(at("https://github.com/octocat/hello/issues/7"))
+        assertFalse(at("https://github.com/someone/hello-world/issues/7"))
+        assertFalse(at("https://ghe.example.com/octocat/hello-world/issues/7"))
+        // Seen from an Enterprise repository, the same name on github.com is another one too.
+        assertFalse(
+            issue
+                .copy(url = "https://github.com/octocat/hello-world/issues/7")
+                .isIn(repo.copy(host = "ghe.example.com")),
+        )
+    }
+
+    fun testARefusedTokenIsReportedAsSuch() {
+        signIn()
+        status = 401
+        answer = """{"message":"Bad credentials"}"""
+
+        val error = runCatching { runBlocking { writer.addComment(project, issue, "Hi") } }.exceptionOrNull()
+
+        assertEquals(AuthenticationRequiredException.Reason.REJECTED, (error as AuthenticationRequiredException).reason)
+    }
+}

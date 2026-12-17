@@ -5,6 +5,8 @@ import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueActor
 import com.github.vhrabar.issuehub.model.IssueDetail
 import com.github.vhrabar.issuehub.model.IssueDevelopment
+import com.github.vhrabar.issuehub.model.IssueDraft
+import com.github.vhrabar.issuehub.model.IssueFieldsChange
 import com.github.vhrabar.issuehub.model.IssueFilterOptions
 import com.github.vhrabar.issuehub.model.IssueLabel
 import com.github.vhrabar.issuehub.model.IssueLinkedBranch
@@ -15,14 +17,19 @@ import com.github.vhrabar.issuehub.model.IssueProjectField
 import com.github.vhrabar.issuehub.model.IssueProjectItem
 import com.github.vhrabar.issuehub.model.IssueQuery
 import com.github.vhrabar.issuehub.model.IssueState
+import com.github.vhrabar.issuehub.model.IssueStateChange
 import com.github.vhrabar.issuehub.model.IssueTimelineItem
+import com.github.vhrabar.issuehub.model.IssueUpdate
 import com.github.vhrabar.issuehub.model.PullRequestState
 import com.github.vhrabar.issuehub.provider.AccountVerification
 import com.github.vhrabar.issuehub.provider.AuthenticationRequiredException
 import com.github.vhrabar.issuehub.provider.IdeAccountImporter
 import com.github.vhrabar.issuehub.provider.ImportableAccount
 import com.github.vhrabar.issuehub.provider.IssueProvider
+import com.github.vhrabar.issuehub.provider.IssueWriter
 import com.github.vhrabar.issuehub.provider.RateLimitedException
+import com.github.vhrabar.issuehub.provider.WriteAccess
+import com.github.vhrabar.issuehub.provider.WriteOutcomeUnknownException
 import com.github.vhrabar.issuehub.settings.IssueHubAccount
 import com.github.vhrabar.issuehub.settings.IssueHubAccounts
 import com.github.vhrabar.issuehub.settings.IssueHubProjectSettings
@@ -254,7 +261,9 @@ private const val API_REPOS_PATH = "/repos/"
 private const val API_COMMITS_PATH = "/commits/"
 private const val WEB_COMMIT_PATH = "/commit/"
 
-class GitHubIssueProvider : IssueProvider {
+class GitHubIssueProvider :
+    IssueProvider,
+    IssueWriter {
     /** One client per server: a user can hold a github.com account and an Enterprise one at once. */
     private val clients = ConcurrentHashMap<String, GitHubClient>()
 
@@ -371,12 +380,86 @@ class GitHubIssueProvider : IssueProvider {
                     .getOrDefault(emptyList()),
             // GitHub has no "issue authors" endpoint; collaborators are the closest cheap stand-in.
             authors = assignees,
-            currentUser =
-                accountFor(repo, IssueHubAccounts.getInstance().accountsFor(identifier))
-                    ?.login
-                    ?.takeIf { it.isNotBlank() },
+            currentUser = currentLogin(repo),
         )
     }
+
+    /** Without an account GitHub takes no changes at all; with one, only trying tells. */
+    override fun canWrite(project: Project): WriteAccess {
+        val repo = detect(project) ?: return WriteAccess.DENIED
+        return if (accountOn(repo) == null) WriteAccess.DENIED else WriteAccess.UNKNOWN
+    }
+
+    override suspend fun addComment(
+        project: Project,
+        issue: Issue,
+        body: String,
+    ): IssueTimelineItem.Comment =
+        write(project, issue) { repo, client, token ->
+            client.addComment(repo, token, issue.id, body).toTimelineItem() as? IssueTimelineItem.Comment
+                ?: throw WriteOutcomeUnknownException(repo.host, "GitHub's answer didn't describe the comment.")
+        }
+
+    override suspend fun setState(
+        project: Project,
+        issue: Issue,
+        change: IssueStateChange,
+    ): IssueUpdate =
+        write(project, issue) { repo, client, token ->
+            client.setState(repo, token, issue.id, change).toUpdate(issue, currentLogin(repo))
+        }
+
+    override suspend fun updateFields(
+        project: Project,
+        issue: Issue,
+        change: IssueFieldsChange,
+    ): IssueUpdate =
+        write(project, issue) { repo, client, token ->
+            client
+                .updateFields(repo, token, issue.id, change)
+                .toUpdate(issue, currentLogin(repo))
+                .let { it.copy(ignoredFields = change.ignoredIn(it.issue)) }
+        }
+
+    override suspend fun createIssue(
+        project: Project,
+        draft: IssueDraft,
+    ): IssueUpdate =
+        write(project, issue = null) { repo, client, token ->
+            val created = client.createIssue(repo, token, draft).toIssue()
+            IssueUpdate(created, ignoredFields = draft.requestedFields().ignoredIn(created))
+        }
+
+    /**
+     * Runs a change against the project's repository, with failures in the terms the UI knows.
+     *
+     * [issue] is the one being changed, or null for a new one. Its tab may have been opened before
+     * the project was pointed at another repository, where the same number is a different issue, so
+     * it has to be in the repository about to be written to.
+     */
+    private suspend fun <T> write(
+        project: Project,
+        issue: Issue?,
+        action: suspend (RepoCoordinates, GitHubClient, String) -> T,
+    ): T {
+        val repo = detect(project) ?: throw GitHubApiException(IssueHubBundle["write.noRepository"])
+        if (issue != null && !issue.isIn(repo)) throw GitHubApiException(IssueHubBundle["write.otherRepository", repo])
+        val (client, token) = session(repo)
+        if (token.isNullOrBlank()) {
+            throw AuthenticationRequiredException(AuthenticationRequiredException.Reason.MISSING, IssueHubBundle["write.noAccount"])
+        }
+        return try {
+            action(repo, client, token)
+        } catch (e: GitHubApiException) {
+            throw e.asProviderFailure(hasToken = true)
+        }
+    }
+
+    private fun accountOn(repo: RepoCoordinates): IssueHubAccount? =
+        accountFor(repo, IssueHubAccounts.getInstance().accountsFor(identifier))
+
+    /** Who reads and writes [repo], once their token has been checked. */
+    private fun currentLogin(repo: RepoCoordinates): String? = accountOn(repo)?.login?.takeIf { it.isNotBlank() }
 
     /**
      * Accepts `owner/name`, `HOST/owner/name` or a repository URL, on github.com or on an Enterprise
