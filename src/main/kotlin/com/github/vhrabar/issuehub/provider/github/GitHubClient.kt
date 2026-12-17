@@ -311,7 +311,7 @@ internal class GitHubClient(
                     put("number", number)
                 }
             }
-        val response = post(graphQlUri(), token, json.encodeToString(JsonObject.serializer(), payload), decode)
+        val response = postQuery(graphQlUri(), token, json.encodeToString(JsonObject.serializer(), payload), decode)
         return response.data?.repository?.issue
             ?: throw GitHubApiException(
                 response.errors.firstOrNull()?.message ?: "GitHub GraphQL returned no data for issue #$number.",
@@ -441,7 +441,7 @@ internal class GitHubClient(
             }
             cached?.let(ConditionalCache::etagOf)?.let { requestBuilder.header(ConditionalCache.IF_NONE_MATCH_HEADER, it) }
 
-            val response = send(requestBuilder.build())
+            val response = send(requestBuilder.build(), retry = true)
             if (response.statusCode() == HTTP_NOT_MODIFIED && cached != null) {
                 return@withContext cached
             }
@@ -455,8 +455,11 @@ internal class GitHubClient(
             response
         }
 
-    /** GraphQL is one POST to one address; the query travels in the body rather than the path. */
-    private suspend fun <T> post(
+    /**
+     * GraphQL is one POST to one address; the query travels in the body rather than the path.
+     * It only reads, so it may be retried like a GET.
+     */
+    private suspend fun <T> postQuery(
         uri: URI,
         token: String?,
         body: String,
@@ -474,7 +477,7 @@ internal class GitHubClient(
                     .POST(HttpRequest.BodyPublishers.ofString(body))
                     .build()
 
-            val response = send(request)
+            val response = send(request, retry = true)
             if (response.statusCode() !in 200..299) {
                 thisLogger().warn("POST:GitHub API returned ${response.statusCode()} for ${uri.path}")
                 throw failure(response)
@@ -484,12 +487,17 @@ internal class GitHubClient(
         }
 
     /**
-     * Sends [request], turning a failure to reach the server into [NetworkUnavailableException],
-     * and sends it once more after [RETRY_DELAY] when the first try failed in a way [isTransient]
-     * says may clear by itself. Every request here only reads, GraphQL's POSTs included, so sending
-     * one twice is harmless.
+     * Sends [request], turning a failure to reach the server into [NetworkUnavailableException].
+     *
+     * With [retry], it is sent once more after [RETRY_DELAY] when the first try failed in a way
+     * [isTransient] says may clear by itself. Only pass true for a request that just reads: one that
+     * timed out may still have been carried out, so sending a write again could apply it twice.
      */
-    private suspend fun send(request: HttpRequest): HttpResponse<String> {
+    private suspend fun send(
+        request: HttpRequest,
+        retry: Boolean,
+    ): HttpResponse<String> {
+        val maxAttempts = if (retry) MAX_ATTEMPTS else 1
         var attempt = 1
         while (true) {
             val response =
@@ -500,14 +508,14 @@ internal class GitHubClient(
                 } catch (e: IOException) {
                     val failure = classifyNetworkFailure(e, request.uri().host)
                     thisLogger().info("${request.method()}:GitHub unreachable for ${request.uri().path} (attempt $attempt): $e")
-                    if (attempt < MAX_ATTEMPTS && isTransient(null, failure)) {
+                    if (attempt < maxAttempts && isTransient(null, failure)) {
                         attempt++
                         delay(RETRY_DELAY)
                         continue
                     }
                     throw failure
                 }
-            if (attempt < MAX_ATTEMPTS && isTransient(response.statusCode())) {
+            if (attempt < maxAttempts && isTransient(response.statusCode())) {
                 thisLogger().info("${request.method()}:GitHub answered ${response.statusCode()} for ${request.uri().path}, retrying")
                 attempt++
                 delay(RETRY_DELAY)

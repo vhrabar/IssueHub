@@ -244,6 +244,10 @@ internal fun GitHubApiException.asAuthenticationFailure(hasToken: Boolean): Auth
 internal fun GitHubApiException.asRateLimit(hasToken: Boolean): RateLimitedException? =
     rateLimitResetAt?.let { RateLimitedException(it, authenticated = hasToken, message.orEmpty(), this) }
 
+/** [this] failure as the shared exception the UI has an answer for, or itself when there is none. */
+internal fun GitHubApiException.asProviderFailure(hasToken: Boolean): Exception =
+    asRateLimit(hasToken) ?: asAuthenticationFailure(hasToken) ?: this
+
 private val ANONYMOUS_REFUSALS = setOf(401, 403, 404)
 
 private const val API_REPOS_PATH = "/repos/"
@@ -315,8 +319,7 @@ class GitHubIssueProvider : IssueProvider {
             val page = client.fetchIssues(repo, token, query)
             IssuePage(page.issues.map { it.toIssue() }, page.hasNext, page.totalCount)
         } catch (e: GitHubApiException) {
-            val hasToken = !token.isNullOrBlank()
-            throw e.asRateLimit(hasToken) ?: e.asAuthenticationFailure(hasToken) ?: e
+            throw e.asProviderFailure(hasToken = !token.isNullOrBlank())
         }
     }
 
