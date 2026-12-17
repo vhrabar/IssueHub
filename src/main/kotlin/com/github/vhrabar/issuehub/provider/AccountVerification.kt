@@ -9,9 +9,12 @@ package com.github.vhrabar.issuehub.provider
  *
  * [missingScopes] is what the provider wanted and didn't get. A missing scope breaks a feature,
  * not the connection, so we list them rather than reject the account.
+ *
+ * [canWriteIssues] is null when only trying a write will tell.
  */
 data class AccountVerification(
     val login: String,
     val grantedScopes: List<String>? = null,
     val missingScopes: List<String> = emptyList(),
+    val canWriteIssues: Boolean? = null,
 )

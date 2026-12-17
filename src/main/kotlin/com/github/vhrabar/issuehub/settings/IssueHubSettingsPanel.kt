@@ -93,7 +93,8 @@ internal class IssueHubSettingsPanel : JBPanel<IssueHubSettingsPanel>(BorderLayo
             .filter { stored -> pending.none { it.account.id == stored.id } }
             .forEach(accounts::remove)
         pending.forEach { entry ->
-            entry.token?.let { accounts.add(entry.account.providerId, entry.account.serverUrl, entry.account.login, it) }
+            val account = entry.account
+            entry.token?.let { accounts.add(account.providerId, account.serverUrl, account.login, it, account.canWriteIssues) }
         }
         IssueHubSettings.getInstance().autoRefreshMinutes = autoRefresh.item
         reset()
@@ -181,9 +182,20 @@ internal class IssueHubSettingsPanel : JBPanel<IssueHubSettingsPanel>(BorderLayo
         }
 
     private fun describe(entry: PendingAccount): String {
-        val verification =
-            entry.verification
-                ?: return IssueHubBundle[if (entry.token == null) "settings.account.unverified" else "settings.account.pending"]
+        val access =
+            IssueHubBundle[
+                when (entry.account.canWriteIssues) {
+                    true -> "settings.account.access.readWrite"
+                    false -> "settings.account.access.readOnly"
+                    null -> "settings.account.access.unknown"
+                },
+            ]
+        if (entry.token == null) return access
+        val verification = entry.verification ?: return IssueHubBundle["settings.account.pending"]
+        return "$access · ${describeScopes(verification)}"
+    }
+
+    private fun describeScopes(verification: AccountVerification): String {
         verification.missingScopes.firstOrNull()?.let { return IssueHubBundle["settings.account.missingScope", it] }
         val granted = verification.grantedScopes ?: return IssueHubBundle["settings.account.scopesUnknown"]
         return IssueHubBundle["settings.account.scopes", granted.joinToString(", ").ifBlank { "—" }]
@@ -250,7 +262,8 @@ internal class IssueHubSettingsPanel : JBPanel<IssueHubSettingsPanel>(BorderLayo
             return
         }
         // Not saved yet, so there is no credential-store id. apply() generates the real one.
-        pending += PendingAccount(IssueHubAccount(PENDING_ID, provider.identifier, serverUrl, login), token, verification)
+        val account = IssueHubAccount(PENDING_ID, provider.identifier, serverUrl, login, verification?.canWriteIssues)
+        pending += PendingAccount(account, token, verification)
         render()
     }
 

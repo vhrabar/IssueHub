@@ -75,7 +75,7 @@ internal class ConditionalCache(
                 .orElse(null)
                 ?.takeIf { it.isNotBlank() }
 
-        private fun digest(token: String?): String {
+        fun digest(token: String?): String {
             if (token.isNullOrBlank()) return ANONYMOUS
             val bytes = MessageDigest.getInstance("SHA-256").digest(token.toByteArray(StandardCharsets.UTF_8))
             return bytes.joinToString("") { "%02x".format(it) }

@@ -1,8 +1,11 @@
 package com.github.vhrabar.issuehub.settings
 
+import com.intellij.configurationStore.deserialize
+import com.intellij.configurationStore.serialize
 import com.intellij.credentialStore.CredentialAttributes
 import com.intellij.credentialStore.generateServiceName
 import com.intellij.ide.passwordSafe.PasswordSafe
+import com.intellij.openapi.util.JDOMUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 
 class IssueHubAccountsTest : BasePlatformTestCase() {
@@ -51,6 +54,42 @@ class IssueHubAccountsTest : BasePlatformTestCase() {
 
         assertEquals("octocat", accounts.accountsFor("github").single().login)
         assertEquals("t0ken", accounts.token(account))
+    }
+
+    fun testWriteAccessSurvivesSavingAndLoading() {
+        accounts.add("github", SERVER, "writer", "a", canWriteIssues = true)
+        accounts.add("github", SERVER, "reader", "b", canWriteIssues = false)
+        accounts.add("github", SERVER, "unknown", "c")
+
+        val saved = serialize(accounts.state)!!
+        accounts.loadState(saved.deserialize(AccountsState::class.java))
+
+        assertEquals(
+            listOf("writer" to true, "reader" to false, "unknown" to null),
+            accounts.accounts.map { it.login to it.canWriteIssues },
+        )
+    }
+
+    fun testAnAccountSavedWithoutWriteAccessLoadsAsUnknown() {
+        val saved =
+            JDOMUtil.load(
+                """<component><option name="accounts"><AccountEntry>
+                <option name="id" value="1" /><option name="providerId" value="github" />
+                <option name="serverUrl" value="$SERVER" /><option name="login" value="octocat" />
+                </AccountEntry></option></component>""",
+            )
+
+        accounts.loadState(saved.deserialize(AccountsState::class.java))
+
+        assertEquals(IssueHubAccount("1", "github", SERVER, "octocat"), accounts.accounts.single())
+    }
+
+    fun testLearningWriteAccessUpdatesTheAccount() {
+        val account = accounts.add("github", SERVER, "octocat", "t0ken")
+
+        accounts.update(account.copy(canWriteIssues = false))
+
+        assertEquals(false, accounts.accounts.single().canWriteIssues)
     }
 
     /** An upgrade must not sign the user out: the token they pasted before accounts existed still works. */

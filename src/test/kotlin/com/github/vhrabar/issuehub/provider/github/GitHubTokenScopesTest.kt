@@ -1,6 +1,7 @@
 package com.github.vhrabar.issuehub.provider.github
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class GitHubTokenScopesTest {
@@ -13,6 +14,24 @@ class GitHubTokenScopesTest {
     @Test
     fun `an empty header means a token with no scopes at all`() {
         assertEquals(emptyList<String>(), parseScopes(""))
+    }
+
+    @Test
+    fun `either repository scope lets a classic token write`() {
+        assertEquals(true, canWriteIssues("ghp_x", listOf("repo", "read:project")))
+        assertEquals(true, canWriteIssues("ghp_x", listOf("public_repo")))
+    }
+
+    @Test
+    fun `a classic token with other scopes or none is read-only`() {
+        assertEquals(false, canWriteIssues("ghp_x", listOf("read:project", "repo:status")))
+        assertEquals(false, canWriteIssues("ghp_x", emptyList()))
+    }
+
+    @Test
+    fun `unpublished permissions leave write access open`() {
+        assertNull(canWriteIssues("github_pat_x", null))
+        assertNull(canWriteIssues("ghu_x", emptyList()))
     }
 
     @Test

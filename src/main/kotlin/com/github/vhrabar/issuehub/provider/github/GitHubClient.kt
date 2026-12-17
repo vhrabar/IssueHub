@@ -43,6 +43,7 @@ import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.SSLHandshakeException
 import kotlin.collections.filterNot
 import kotlin.time.Duration.Companion.seconds
@@ -152,6 +153,28 @@ internal data class GitHubViewer(
 /** `X-OAuth-Scopes` is a comma-separated list, and empty for a token that was granted none. */
 internal fun parseScopes(header: String): List<String> = header.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
+/**
+ * Whether a token granted [scopes] may change issues, or null when they don't settle it.
+ *
+ * `public_repo` counts although it only covers public repositories. A GitHub App's token can report
+ * an empty list because its permissions aren't scopes, so an empty list only means "nothing" for
+ * the other kinds.
+ */
+internal fun canWriteIssues(
+    token: String,
+    scopes: List<String>?,
+): Boolean? =
+    when {
+        scopes == null -> null
+        scopes.isEmpty() && APP_TOKEN_PREFIXES.any(token::startsWith) -> null
+        else -> WRITE_SCOPES.any { it in scopes }
+    }
+
+private val WRITE_SCOPES = setOf("repo", "public_repo")
+
+/** Tokens a GitHub App acts with, for a user and for an installation. */
+private val APP_TOKEN_PREFIXES = listOf("ghu_", "ghs_")
+
 /** One page of issues, with pull requests already dropped. */
 internal data class GitHubIssuePage(
     val issues: List<GitHubIssueDto>,
@@ -183,6 +206,9 @@ internal class GitHubClient(
             .newBuilder()
             .connectTimeout(Duration.ofSeconds(20))
             .build()
+
+    /** The scopes each token was last seen with, by the token's digest. */
+    private val scopesByToken = ConcurrentHashMap<String, List<String>>()
 
     private val json =
         Json {
@@ -277,14 +303,24 @@ internal class GitHubClient(
         val response = getResponse(URI.create("$baseUrl/user"), token)
         return GitHubViewer(
             login = json.decodeFromString<GitHubUserDto>(response.body()).login,
-            scopes =
-                response
-                    .headers()
-                    .firstValue(SCOPES_HEADER)
-                    .orElse(null)
-                    ?.let(::parseScopes),
+            scopes = scopesIn(response),
         )
     }
+
+    /**
+     * What [token] may do according to GitHub's latest answer to a GET, or null when no answer said.
+     *
+     * Read off the answers as they arrive: one replayed from [conditionalCache] still carries the
+     * scopes from when it was stored, and they can be edited without the token changing.
+     */
+    fun grantedScopes(token: String): List<String>? = scopesByToken[ConditionalCache.digest(token)]
+
+    private fun scopesIn(response: HttpResponse<String>): List<String>? =
+        response
+            .headers()
+            .firstValue(SCOPES_HEADER)
+            .orElse(null)
+            ?.let(::parseScopes)
 
     /**
      * The pull requests and branches opened for an issue, GitHub's "Development" section.
@@ -558,6 +594,7 @@ internal class GitHubClient(
             cached?.let(ConditionalCache::etagOf)?.let { requestBuilder.header(ConditionalCache.IF_NONE_MATCH_HEADER, it) }
 
             val response = send(requestBuilder.build(), retry = true)
+            scopesIn(response)?.let { scopesByToken[key.tokenDigest] = it }
             if (response.statusCode() == HTTP_NOT_MODIFIED && cached != null) {
                 return@withContext cached
             }

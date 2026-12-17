@@ -294,6 +294,7 @@ class GitHubIssueProvider :
                     ?.takeIf { granted -> PROJECT_SCOPES.none { it in granted } }
                     ?.let { listOf(PROJECT_SCOPES.first()) }
                     .orEmpty(),
+            canWriteIssues = canWriteIssues(token, viewer.scopes),
         )
     }
 
@@ -323,9 +324,11 @@ class GitHubIssueProvider :
         query: IssueQuery,
     ): IssuePage {
         val repo = detect(project) ?: return IssuePage(emptyList())
-        val (client, token) = session(repo)
+        val session = session(repo)
+        val (client, token) = session
         return try {
             val page = client.fetchIssues(repo, token, query)
+            rememberWriteAccess(session)
             IssuePage(page.issues.map { it.toIssue() }, page.hasNext, page.totalCount)
         } catch (e: GitHubApiException) {
             throw e.asProviderFailure(hasToken = !token.isNullOrBlank())
@@ -384,10 +387,15 @@ class GitHubIssueProvider :
         )
     }
 
-    /** Without an account GitHub takes no changes at all; with one, only trying tells. */
+    /** Without an account GitHub takes no changes at all; with one, it depends on the token's scopes. */
     override fun canWrite(project: Project): WriteAccess {
         val repo = detect(project) ?: return WriteAccess.DENIED
-        return if (accountOn(repo) == null) WriteAccess.DENIED else WriteAccess.UNKNOWN
+        val account = accountOn(repo) ?: return WriteAccess.DENIED
+        return when (account.canWriteIssues) {
+            true -> WriteAccess.ALLOWED
+            false -> WriteAccess.DENIED
+            null -> WriteAccess.UNKNOWN
+        }
     }
 
     override suspend fun addComment(
@@ -455,6 +463,19 @@ class GitHubIssueProvider :
         }
     }
 
+    /**
+     * Saves what the latest answer said about the token's scopes. An account added without
+     * checking its token learns it this way, and so does one whose scopes were edited on GitHub since.
+     */
+    private fun rememberWriteAccess(session: Session) {
+        val account = session.account ?: return
+        val token = session.token ?: return
+        val canWrite = canWriteIssues(token, session.client.grantedScopes(token)) ?: return
+        if (canWrite != account.canWriteIssues) {
+            IssueHubAccounts.getInstance().update(account.copy(canWriteIssues = canWrite))
+        }
+    }
+
     private fun accountOn(repo: RepoCoordinates): IssueHubAccount? =
         accountFor(repo, IssueHubAccounts.getInstance().accountsFor(identifier))
 
@@ -508,13 +529,19 @@ class GitHubIssueProvider :
      * absence of an account isn't an error here. An Enterprise repository always has an account,
      * since that account is the only reason its remote was recognised.
      */
-    private fun session(repo: RepoCoordinates): Pair<GitHubClient, String?> {
+    private fun session(repo: RepoCoordinates): Session {
         val accounts = IssueHubAccounts.getInstance()
         val account =
             accountFor(repo, accounts.accountsFor(identifier))
                 ?: if (repo.host == RepoDetector.GITHUB_HOST) accounts.adoptLegacyToken(identifier, defaultServerUrl) else null
-        return client(account?.serverUrl ?: defaultServerUrl) to account?.let { accounts.token(it) }
+        return Session(client(account?.serverUrl ?: defaultServerUrl), account?.let { accounts.token(it) }, account)
     }
+
+    private data class Session(
+        val client: GitHubClient,
+        val token: String?,
+        val account: IssueHubAccount?,
+    )
 
     private fun client(serverUrl: String): GitHubClient = clients.getOrPut(serverUrl) { GitHubClient(serverUrl) }
 

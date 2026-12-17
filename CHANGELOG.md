@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- The accounts page shows whether each account is "Read-only" or "Read & write". GitHub doesn't say for fine-grained tokens, so those show "Write access is checked on first write".
+
+### Fixed
+
+- Accounts are kept when the IDE restarts. Before, the list of accounts was never written to disk, so accounts have to be added once more after updating.
+- Saved accounts no longer show "not verified yet" on the accounts page when they have been verified.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

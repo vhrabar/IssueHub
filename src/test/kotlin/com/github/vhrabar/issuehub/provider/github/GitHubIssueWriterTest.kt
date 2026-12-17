@@ -8,6 +8,7 @@ import com.github.vhrabar.issuehub.model.IssueField
 import com.github.vhrabar.issuehub.model.IssueFieldsChange
 import com.github.vhrabar.issuehub.model.IssueLabel
 import com.github.vhrabar.issuehub.model.IssueMilestone
+import com.github.vhrabar.issuehub.model.IssueQuery
 import com.github.vhrabar.issuehub.model.IssueState
 import com.github.vhrabar.issuehub.model.IssueStateChange
 import com.github.vhrabar.issuehub.model.IssueTimelineItem
@@ -28,7 +29,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 class GitHubIssueWriterTest : BasePlatformTestCase() {
     private val accounts get() = IssueHubAccounts.getInstance()
     private val settings get() = IssueHubProjectSettings.getInstance(project)
-    private val writer: IssueWriter = GitHubIssueProvider()
+    private val provider = GitHubIssueProvider()
+    private val writer: IssueWriter = provider
 
     private lateinit var server: HttpServer
     private val requests = CopyOnWriteArrayList<String>()
@@ -39,6 +41,12 @@ class GitHubIssueWriterTest : BasePlatformTestCase() {
     @Volatile
     private var answer = ""
 
+    @Volatile
+    private var scopes: String? = null
+
+    @Volatile
+    private var etag: String? = null
+
     override fun setUp() {
         super.setUp()
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -46,8 +54,15 @@ class GitHubIssueWriterTest : BasePlatformTestCase() {
             requests += "${exchange.requestMethod} ${exchange.requestURI.path}"
             exchange.requestBody.readBytes()
             val bytes = answer.toByteArray(StandardCharsets.UTF_8)
-            exchange.sendResponseHeaders(status, bytes.size.toLong())
-            exchange.responseBody.use { it.write(bytes) }
+            scopes?.let { exchange.responseHeaders.add("X-OAuth-Scopes", it) }
+            etag?.let { exchange.responseHeaders.add("ETag", it) }
+            if (etag != null && exchange.requestHeaders.getFirst("If-None-Match") == etag) {
+                exchange.sendResponseHeaders(304, -1)
+                exchange.close()
+            } else {
+                exchange.sendResponseHeaders(status, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
         }
         server.start()
     }
@@ -96,6 +111,61 @@ class GitHubIssueWriterTest : BasePlatformTestCase() {
         assertEquals(WriteAccess.DENIED, writer.canWrite(project))
 
         signIn()
+        assertEquals(WriteAccess.UNKNOWN, writer.canWrite(project))
+    }
+
+    fun testWriteAccessFollowsWhatTheAccountMayDo() {
+        signIn()
+        val account = accounts.accounts.single()
+
+        accounts.update(account.copy(canWriteIssues = true))
+        assertEquals(WriteAccess.ALLOWED, writer.canWrite(project))
+
+        accounts.update(account.copy(canWriteIssues = false))
+        assertEquals(WriteAccess.DENIED, writer.canWrite(project))
+    }
+
+    fun testCheckingATokenTellsWhetherItMayWrite() {
+        answer = """{"login":"mona"}"""
+        scopes = "read:project"
+
+        val verification = runBlocking { provider.verifyToken("http://127.0.0.1:${server.address.port}", "secret") }
+
+        assertEquals(false, verification.canWriteIssues)
+    }
+
+    fun testLoadingTheListFillsInWriteAccess() {
+        signIn()
+        answer = "[]"
+        scopes = "repo, read:project"
+
+        runBlocking { provider.fetchIssues(project, IssueQuery()) }
+
+        assertEquals(true, accounts.accounts.single().canWriteIssues)
+        assertEquals(WriteAccess.ALLOWED, writer.canWrite(project))
+    }
+
+    /** A 304 replays the stored list, but its own headers say what the token may do now. */
+    fun testAnUnchangedListStillNoticesChangedScopes() {
+        signIn()
+        answer = "[]"
+        etag = "\"v1\""
+        scopes = "read:project"
+        runBlocking { provider.fetchIssues(project, IssueQuery()) }
+        assertEquals(WriteAccess.DENIED, writer.canWrite(project))
+
+        scopes = "repo"
+        runBlocking { provider.fetchIssues(project, IssueQuery()) }
+
+        assertEquals(WriteAccess.ALLOWED, writer.canWrite(project))
+    }
+
+    fun testAListWithoutScopesLeavesWriteAccessUnknown() {
+        signIn()
+        answer = "[]"
+
+        runBlocking { provider.fetchIssues(project, IssueQuery()) }
+
         assertEquals(WriteAccess.UNKNOWN, writer.canWrite(project))
     }
 
