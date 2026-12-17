@@ -15,6 +15,7 @@ import com.github.vhrabar.issuehub.provider.IssueWriter
 import com.github.vhrabar.issuehub.provider.WriteAccess
 import com.github.vhrabar.issuehub.provider.WriteForbiddenException
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.util.concurrent.CopyOnWriteArrayList
@@ -44,6 +45,19 @@ class IssueCommentBoxTest : BasePlatformTestCase() {
 
         @Volatile
         var access = WriteAccess.UNKNOWN
+
+        @Volatile
+        var previews = true
+
+        @Volatile
+        var rendered: Result<String> = Result.success("<p><b>Hi</b></p>")
+
+        override val previewsMarkdown get() = previews
+
+        override suspend fun renderMarkdown(
+            project: Project,
+            markdown: String,
+        ) = rendered.getOrThrow()
 
         override val identifier = "test"
         override val displayName = "Test"
@@ -103,7 +117,42 @@ class IssueCommentBoxTest : BasePlatformTestCase() {
         }
     }
 
-    private fun box(target: Issue = issue) = IssueCommentBox(project, { target }, { writer })
+    private fun box(target: Issue = issue) =
+        IssueCommentBox(project, { target }, { writer }).also { Disposer.register(testRootDisposable, it) }
+
+    private fun IssueCommentBox.preview() {
+        showTab(previewing = true)
+        PlatformTestUtil.waitWithEventsDispatching("the preview didn't finish", { !isRendering }, 10)
+    }
+
+    fun testPreviewingAndGoingBackKeepsTheText() {
+        val box = box()
+        box.editor.text = "**Hi**"
+
+        box.preview()
+        box.showTab(previewing = false)
+
+        assertTrue(box.previewHtml, box.previewHtml.contains("<b>Hi</b>"))
+        assertEquals("**Hi**", box.editor.text)
+        assertEquals("**Hi**", drafts[issue.url])
+    }
+
+    fun testAFailedPreviewLeavesTheTextAlone() {
+        writer.rendered = Result.failure(IllegalStateException("Offline."))
+        val box = box()
+        box.editor.text = "**Hi**"
+
+        box.preview()
+
+        assertTrue(box.previewHtml, box.previewHtml.contains("Offline."))
+        assertEquals("**Hi**", box.editor.text)
+    }
+
+    fun testNoPreviewWhenTheTrackerCantRender() {
+        writer.previews = false
+
+        assertFalse(box().offersPreview)
+    }
 
     private fun IssueCommentBox.send(text: String) {
         editor.text = text

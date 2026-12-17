@@ -410,6 +410,21 @@ class GitHubIssueProvider :
         }
     }
 
+    override val previewsMarkdown = true
+
+    override suspend fun renderMarkdown(
+        project: Project,
+        markdown: String,
+    ): String {
+        val repo = detect(project) ?: throw GitHubApiException(IssueHubBundle["write.noRepository"])
+        val (client, token) = session(repo)
+        return try {
+            client.renderMarkdown(repo, token, markdown)
+        } catch (e: GitHubApiException) {
+            throw e.asProviderFailure(hasToken = !token.isNullOrBlank())
+        }
+    }
+
     override suspend fun addComment(
         project: Project,
         issue: Issue,

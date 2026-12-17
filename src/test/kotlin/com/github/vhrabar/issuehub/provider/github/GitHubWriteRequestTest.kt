@@ -133,6 +133,21 @@ class GitHubWriteRequestTest {
     }
 
     @Test
+    fun `a preview is rendered as GitHub would in the repository`() {
+        body = "<p><strong>Hi</strong> <a href=\"https://github.com/octocat/hello-world/issues/7\">#7</a></p>"
+
+        val html = runBlocking { client.renderMarkdown(repo, "t", "**Hi** #7") }
+
+        val sent = writes.single()
+        assertEquals("POST" to "/markdown", sent.method to sent.path)
+        assertEquals(
+            Json.parseToJsonElement("""{"text":"**Hi** #7","mode":"gfm","context":"octocat/hello-world"}"""),
+            Json.parseToJsonElement(sent.body),
+        )
+        assertEquals(body, html)
+    }
+
+    @Test
     fun `closing sends the reason`() {
         runBlocking { client.setState(repo, "t", 7, IssueStateChange.Close(IssueCloseReason.NOT_PLANNED)) }
 

@@ -11,6 +11,7 @@ import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.ui.OnePixelSplitter
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
@@ -129,6 +130,7 @@ internal class IssueDetailPanel(
     internal fun preferredFocusComponent(): JComponent = thread
 
     init {
+        Disposer.register(this, commentBox)
         add(header(), BorderLayout.NORTH)
         add(body, BorderLayout.CENTER)
         renderHeader()

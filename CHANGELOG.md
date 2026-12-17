@@ -7,6 +7,7 @@
 ### Added
 
 - Comment on an issue from its tab, in a box under the thread. "Comment""" or Ctrl+Enter (Cmd+Enter on macOS) posts it, and it shows up in the thread straight away. If posting fails, the text stays in the box with the reason next to it, and an unsent comment is still there after closing and reopening the tab. Drafts are kept in memory only, so they don't survive restarting the IDE. The box doesn't show for a read-only account.
+-Preview next to Write in the comment box shows the comment as GitHub will render it, links to issues and people included. It asks GitHub to render it, so it needs a connection.
 
 - The accounts page shows whether each account is "Read-only" or "Read & write". GitHub doesn't say for fine-grained tokens, so those show "Write access is checked on first write".
 

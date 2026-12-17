@@ -387,6 +387,24 @@ internal class GitHubClient(
             )
     }
 
+    /**
+     * [markdown] as GitHub renders it in [repo], where `#123` and `@login` become links. It only
+     * reads, so it is sent like a GraphQL query, retries included.
+     */
+    suspend fun renderMarkdown(
+        repo: RepoCoordinates,
+        token: String?,
+        markdown: String,
+    ): String {
+        val payload =
+            buildJsonObject {
+                put("text", markdown)
+                put("mode", "gfm")
+                put("context", "${repo.owner}/${repo.name}")
+            }
+        return postQuery(URI.create("$baseUrl/markdown"), token, json.encodeToString(JsonObject.serializer(), payload)) { it }
+    }
+
     /** Posts a comment, answered in the same shape a comment has in the timeline. */
     suspend fun addComment(
         repo: RepoCoordinates,

@@ -30,6 +30,18 @@ interface IssueWriter {
     /** Called on the EDT, so it answers from what is already known rather than asking the tracker. */
     fun canWrite(project: Project): WriteAccess
 
+    /** Whether [renderMarkdown] works, which decides if a comment can be previewed. */
+    val previewsMarkdown: Boolean get() = false
+
+    /**
+     * [markdown] as HTML, rendered the way the tracker would render it in the project's repository.
+     * Only called when [previewsMarkdown] is true. It changes nothing, so it is safe to retry.
+     */
+    suspend fun renderMarkdown(
+        project: Project,
+        markdown: String,
+    ): String = throw UnsupportedOperationException("This tracker can't preview Markdown.")
+
     /** Posts [body], Markdown source, and returns the comment as the tracker stored it. */
     suspend fun addComment(
         project: Project,
