@@ -17,10 +17,21 @@ import javax.swing.Icon
  * provider, so there is nothing here to keep in sync.
  */
 internal class IssueVirtualFile(
-    val issue: Issue,
+    issue: Issue,
 ) : LightVirtualFile(issue.displayNumber, IssueFileType, "") {
+    /** Replaced when the issue is changed from the IDE, so the tab's icon follows its state. */
+    var issue: Issue = issue
+        private set
+
     init {
         isWritable = false
+    }
+
+    /** Takes over [changed] if it is this file's issue, and says whether it was. */
+    fun update(changed: Issue): Boolean {
+        if (!issue.isSameAs(changed)) return false
+        issue = changed
+        return true
     }
 
     /** Editor tabs are titled from this; the full title lives in the panel header. */
@@ -33,7 +44,7 @@ internal class IssueVirtualFile(
             issue: Issue,
         ) {
             val manager = FileEditorManager.getInstance(project)
-            val open = manager.openFiles.firstOrNull { it is IssueVirtualFile && it.issue.id == issue.id }
+            val open = manager.openFiles.firstOrNull { it is IssueVirtualFile && it.issue.isSameAs(issue) }
             manager.openFile(open ?: IssueVirtualFile(issue), true)
         }
     }

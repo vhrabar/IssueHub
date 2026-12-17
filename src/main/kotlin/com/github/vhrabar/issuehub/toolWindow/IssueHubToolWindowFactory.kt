@@ -208,6 +208,10 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                 },
             )
 
+            project.messageBus
+                .connect(this)
+                .subscribe(IssueChangeListener.TOPIC, IssueChangeListener { applyChange(it.issue) })
+
             refresh(reloadOptions = true)
             scheduleAutoRefresh()
         }
@@ -492,6 +496,34 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                             updatePageFooter()
                         }
                 }
+            }
+        }
+
+        /**
+         * Takes over an issue that was just changed, without reading the list again.
+         *
+         * A request already on its way may have been answered before the change, and would put the old
+         * row back, so it is dropped and sent again.
+         */
+        private fun applyChange(issue: Issue) {
+            val shown = lastResult ?: return
+            // The repository setting can change without this list having been reloaded yet, and the
+            // same number is a different issue there.
+            if (IssueProvider.firstApplicable(project)?.sourceLabel(project) != shown.source) return
+            // A failure message or another query's rows may have taken the list's place since.
+            val onScreen = shown.matches(shown.source, filterBar.query) && shownRows() == shown.issues
+            val changed = shown.withChanged(issue)
+            lastResult = changed
+            if (onScreen && changed != shown) {
+                showSnapshot(changed)
+                updatePageFooter()
+            }
+            if (refreshing) {
+                refresh(reloadOptions = true, background = true)
+            } else if (loadingMore) {
+                requestId++
+                loadingMore = false
+                loadMore()
             }
         }
 

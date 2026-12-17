@@ -2,6 +2,8 @@ package com.github.vhrabar.issuehub.toolWindow
 
 import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueQuery
+import com.github.vhrabar.issuehub.model.IssueSortDirection
+import com.github.vhrabar.issuehub.model.IssueSortField
 import com.github.vhrabar.issuehub.provider.AuthenticationRequiredException
 import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
 import com.github.vhrabar.issuehub.provider.RateLimitedException
@@ -27,7 +29,69 @@ internal data class IssueListSnapshot(
         source: String?,
         query: IssueQuery,
     ): Boolean = this.source == source && this.query.copy(page = 1) == query.copy(page = 1)
+
+    /**
+     * The list after [issue] changed: its row replaced, or taken out when it no longer fits the
+     * query. An issue that wasn't listed and now fits is added where the sort order puts it.
+     *
+     * A row keeps its place even if the list is sorted by what changed; having it jump away while
+     * the user works on it would be worse than an order that is off until the next reload.
+     */
+    fun withChanged(issue: Issue): IssueListSnapshot {
+        val index = issues.indexOfFirst { it.id == issue.id }
+        val fits = query.accepts(issue)
+        return when {
+            index >= 0 && fits == false -> {
+                copy(
+                    issues = issues.filterIndexed { i, _ -> i != index },
+                    // Everything after it moved up a place on the tracker too, so the first row of the
+                    // next page is now the last of this one. Reading this page again picks it up, and
+                    // the rows already shown are dropped as repeats.
+                    nextPage = nextPage?.let { query.page },
+                    totalCount = totalCount?.minus(1),
+                )
+            }
+
+            index >= 0 -> {
+                copy(issues = issues.map { if (it.id == issue.id) issue else it })
+            }
+
+            fits == true -> {
+                withAdded(issue)
+            }
+
+            else -> {
+                this
+            }
+        }
+    }
+
+    private fun withAdded(issue: Issue): IssueListSnapshot {
+        val order = query.order()
+        val before = issues.indexOfFirst { order.compare(issue, it) < 0 }
+        // Past the last row loaded, it belongs on a page the user hasn't asked for yet.
+        if (before < 0 && nextPage != null) return this
+        val position = if (before < 0) issues.size else before
+        return copy(
+            issues = issues.take(position) + issue + issues.drop(position),
+            // With pages still to load, it may have been counted among those already.
+            totalCount = if (nextPage == null) totalCount?.plus(1) else totalCount,
+        )
+    }
 }
+
+private fun IssueQuery.order(): Comparator<Issue> {
+    val ascending: Comparator<Issue> =
+        when (sortField) {
+            IssueSortField.CREATED -> compareBy { instantOf(it.createdAt) }
+            IssueSortField.UPDATED -> compareBy { instantOf(it.updatedAt) }
+            IssueSortField.COMMENTS -> compareBy { it.commentCount }
+            IssueSortField.NUMBER -> compareBy { it.id }
+        }
+    return if (sortDirection == IssueSortDirection.ASC) ascending else ascending.reversed()
+}
+
+private fun instantOf(stamp: String): Instant? = runCatching { Instant.parse(stamp) }.getOrNull()
 
 /**
  * Whether a list already on screen should survive a failed reload, with a notice above it.

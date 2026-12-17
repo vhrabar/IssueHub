@@ -3,6 +3,7 @@ package com.github.vhrabar.issuehub.toolWindow
 import com.github.vhrabar.issuehub.IssueHubBundle
 import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueDetail
+import com.github.vhrabar.issuehub.model.IssueUpdate
 import com.github.vhrabar.issuehub.provider.IssueProvider
 import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
 import com.intellij.ide.BrowserUtil
@@ -26,6 +27,7 @@ import java.time.Instant
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.ScrollPaneConstants
+import javax.swing.SwingUtilities
 
 /**
  * The "main body" view of a single issue: title, metadata and the thread of activity below them.
@@ -73,6 +75,11 @@ internal class IssueDetailPanel(
             add(noticeLabel)
             add(ActionLink(IssueHubBundle["detail.retry"]) { refresh() }.apply { border = JBUI.Borders.emptyLeft(8) })
         }
+    private val threadScroll =
+        JBScrollPane(thread).apply {
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+            border = JBUI.Borders.empty()
+        }
     private val cardLayout = CardLayout()
     private val center =
         JBPanel<JBPanel<*>>(cardLayout).apply {
@@ -83,17 +90,16 @@ internal class IssueDetailPanel(
                 },
                 STATUS_CARD,
             )
-            add(
-                JBScrollPane(thread).apply {
-                    horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
-                    border = JBUI.Borders.empty()
-                },
-                BODY_CARD,
-            )
+            add(threadScroll, BODY_CARD)
         }
 
     /** Guards against a slow reload landing after a newer one. */
     private var requestId = 0
+    private var loading = false
+
+    /** What the thread was last drawn from; [bodyShown] is false while a message is in its place. */
+    private var detail: IssueDetail? = null
+    private var bodyShown = false
 
     /**
      * Thread and sidebar side by side, on a divider the user can move and the IDE remembers, since
@@ -116,6 +122,9 @@ internal class IssueDetailPanel(
         add(header(), BorderLayout.NORTH)
         add(body, BorderLayout.CENTER)
         renderHeader()
+        project.messageBus
+            .connect(this)
+            .subscribe(IssueChangeListener.TOPIC, IssueChangeListener(::applyChange))
         refresh()
     }
 
@@ -183,6 +192,8 @@ internal class IssueDetailPanel(
             return
         }
         val id = ++requestId
+        loading = true
+        bodyShown = false
         notice.isVisible = false
         statusLabel.text = IssueHubBundle["detail.loading"]
         cardLayout.show(center, STATUS_CARD)
@@ -192,6 +203,7 @@ internal class IssueDetailPanel(
             val result = runCatching { runBlocking { provider.fetchIssueDetail(project, issue) } }
             ApplicationManager.getApplication().invokeLater {
                 if (id != requestId) return@invokeLater
+                loading = false
                 result
                     .onSuccess { detail ->
                         detail?.issue?.let { issue = it }
@@ -219,9 +231,48 @@ internal class IssueDetailPanel(
      * where the description would be, rather than replacing the whole view with a message.
      */
     private fun showBody(detail: IssueDetail?) {
+        this.detail = detail
+        bodyShown = true
         thread.show(issueThread(issue, detail))
         sidebar.show(issue, detail)
         cardLayout.show(center, BODY_CARD)
+    }
+
+    /**
+     * Takes over a change made from the IDE: the issue as the tracker returned it, and the history
+     * it caused added to the end of the thread.
+     */
+    private fun applyChange(update: IssueUpdate) {
+        if (!issue.isSameAs(update.issue)) return
+        issue = update.issue
+        renderHeader()
+        when {
+            // The answer on its way may predate the change, so ask again.
+            loading -> {
+                refresh()
+            }
+
+            bodyShown -> {
+                val known = detail ?: IssueDetail(issue)
+                keepingScroll { showBody(known.copy(issue = issue, timeline = known.timeline + update.events)) }
+            }
+
+            // The thread couldn't be loaded; its place still says why, and the sidebar is all there is to update.
+            else -> {
+                sidebar.show(issue, null)
+            }
+        }
+    }
+
+    /** Redraws the thread without sending the reader back to another part of it. */
+    private fun keepingScroll(redraw: () -> Unit) {
+        val position = threadScroll.viewport.viewPosition
+        redraw()
+        // Queued behind the thread's own second measurement, when the cards have their real height.
+        SwingUtilities.invokeLater {
+            threadScroll.validate()
+            threadScroll.viewport.viewPosition = position
+        }
     }
 
     private companion object {

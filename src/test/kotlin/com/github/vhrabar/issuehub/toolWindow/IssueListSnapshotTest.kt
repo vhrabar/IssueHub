@@ -1,11 +1,16 @@
 package com.github.vhrabar.issuehub.toolWindow
 
+import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueQuery
+import com.github.vhrabar.issuehub.model.IssueSortDirection
+import com.github.vhrabar.issuehub.model.IssueState
 import com.github.vhrabar.issuehub.model.IssueStateFilter
 import com.github.vhrabar.issuehub.provider.AuthenticationRequiredException
 import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
 import com.github.vhrabar.issuehub.provider.RateLimitedException
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
@@ -77,5 +82,84 @@ class IssueListSnapshotTest {
     fun `no reload until a rate limit lifts`() {
         assertFalse(due(rateLimitedUntil = now.plusSeconds(1)))
         assertTrue(due(rateLimitedUntil = now))
+    }
+
+    private fun issue(
+        id: Int,
+        state: IssueState = IssueState.OPEN,
+        title: String = "Issue $id",
+    ) = Issue(
+        id = id,
+        displayNumber = "#$id",
+        title = title,
+        state = state,
+        url = "https://github.com/octocat/hello/issues/$id",
+        createdAt = "2026-01-%02dT00:00:00Z".format(id),
+        updatedAt = "2026-01-%02dT00:00:00Z".format(id),
+    )
+
+    /** Newest first, as the default query has it. */
+    private fun listOfIssues(
+        vararg ids: Int,
+        query: IssueQuery = IssueQuery(),
+        nextPage: Int? = null,
+        totalCount: Int? = null,
+    ) = IssueListSnapshot("octocat/hello", query, ids.map { issue(it) }, nextPage, totalCount, now)
+
+    private val IssueListSnapshot.ids get() = issues.map { it.id }
+
+    @Test
+    fun `a changed issue replaces its row in place`() {
+        val changed = listOfIssues(5, 4, 3).withChanged(issue(4, title = "Renamed"))
+
+        assertEquals(listOf("Issue 5", "Renamed", "Issue 3"), changed.issues.map { it.title })
+    }
+
+    @Test
+    fun `closing an issue takes it out of a list of open ones`() {
+        val changed = listOfIssues(5, 4, 3, totalCount = 3).withChanged(issue(4, IssueState.CLOSED))
+
+        assertEquals(listOf(5, 3), changed.ids)
+        assertEquals(2, changed.totalCount)
+        assertNull("every page was loaded", changed.nextPage)
+    }
+
+    @Test
+    fun `closing an issue leaves it in a list of all of them`() {
+        val changed =
+            listOfIssues(5, 4, query = IssueQuery(state = IssueStateFilter.ALL)).withChanged(issue(4, IssueState.CLOSED))
+
+        assertEquals(listOf(IssueState.OPEN, IssueState.CLOSED), changed.issues.map { it.state })
+    }
+
+    @Test
+    fun `after a row goes the last page is read again so the next one isn't a row short`() {
+        val snapshot = listOfIssues(5, 4, 3, query = IssueQuery(page = 2), nextPage = 3)
+
+        assertEquals(2, snapshot.withChanged(issue(4, IssueState.CLOSED)).nextPage)
+        assertEquals(3, snapshot.withChanged(issue(4)).nextPage)
+    }
+
+    @Test
+    fun `a reopened issue returns to where the sort order has it`() {
+        assertEquals(listOf(5, 4, 3), listOfIssues(5, 3).withChanged(issue(4)).ids)
+        assertEquals(listOf(5, 4, 3), listOfIssues(5, 4).withChanged(issue(3)).ids)
+
+        val oldestFirst = IssueQuery(sortDirection = IssueSortDirection.ASC)
+        assertEquals(listOf(3, 4, 5), listOfIssues(3, 5, query = oldestFirst).withChanged(issue(4)).ids)
+    }
+
+    @Test
+    fun `an issue that belongs on a later page isn't added early`() {
+        assertEquals(listOf(5, 4), listOfIssues(5, 4, nextPage = 2).withChanged(issue(3)).ids)
+    }
+
+    @Test
+    fun `a text search keeps its rows but takes no new ones`() {
+        val search = listOfIssues(5, 4, query = IssueQuery(text = "crash"))
+
+        assertEquals(listOf(5, 4), search.withChanged(issue(4, title = "Renamed")).ids)
+        assertEquals(listOf(5, 4), search.withChanged(issue(3)).ids)
+        assertEquals(listOf(5), search.withChanged(issue(4, IssueState.CLOSED)).ids)
     }
 }

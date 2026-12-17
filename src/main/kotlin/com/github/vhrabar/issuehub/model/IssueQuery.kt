@@ -54,6 +54,40 @@ data class IssueQuery(
                 assignee != null ||
                 author != null ||
                 milestone != null
+
+    /**
+     * Whether [issue] belongs in this query's results, for an issue that changed after they were read.
+     *
+     * Null when only the tracker can tell: every filter checked here lets it through, but there is
+     * a text search too, and what that matches is up to the tracker.
+     */
+    fun accepts(issue: Issue): Boolean? {
+        val stateFits =
+            when (state) {
+                IssueStateFilter.OPEN -> issue.state != IssueState.CLOSED
+                IssueStateFilter.CLOSED -> issue.state != IssueState.OPEN
+                IssueStateFilter.ALL -> true
+            }
+        val labelsFit = labels.all { wanted -> issue.labels.any { it.name.equals(wanted, ignoreCase = true) } }
+        val assigneeFits =
+            when (assignee) {
+                null -> true
+                AssigneeFilter.Unassigned -> issue.assignees.isEmpty()
+                is AssigneeFilter.User -> issue.assignees.any { it.login.equals(assignee.login, ignoreCase = true) }
+            }
+        val authorFits = author == null || issue.author?.login.equals(author, ignoreCase = true)
+        val milestoneFits =
+            when (milestone) {
+                null -> true
+                MilestoneFilter.None -> issue.milestone == null
+                is MilestoneFilter.Named -> issue.milestone?.number == milestone.milestone.number
+            }
+        return when {
+            !(stateFits && labelsFit && assigneeFits && authorFits && milestoneFits) -> false
+            text.isNotBlank() -> null
+            else -> true
+        }
+    }
 }
 
 /**
