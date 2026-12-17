@@ -15,7 +15,9 @@ import com.github.vhrabar.issuehub.model.IssueTimelineItem
 import com.github.vhrabar.issuehub.model.MilestoneChange
 import com.github.vhrabar.issuehub.provider.AuthenticationRequiredException
 import com.github.vhrabar.issuehub.provider.IssueWriter
+import com.github.vhrabar.issuehub.provider.RateLimitedException
 import com.github.vhrabar.issuehub.provider.WriteAccess
+import com.github.vhrabar.issuehub.provider.WriteForbiddenException
 import com.github.vhrabar.issuehub.settings.IssueHubAccounts
 import com.github.vhrabar.issuehub.settings.IssueHubProjectSettings
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
@@ -296,6 +298,63 @@ class GitHubIssueWriterTest : BasePlatformTestCase() {
                 .copy(url = "https://github.com/octocat/hello-world/issues/7")
                 .isIn(repo.copy(host = "ghe.example.com")),
         )
+    }
+
+    private fun failedComment(): Throwable? = runCatching { runBlocking { writer.addComment(project, issue, "Hi") } }.exceptionOrNull()
+
+    fun testATokenWithoutPermissionTurnsWritesOffAndSaysWhereToFixIt() {
+        signIn()
+        status = 403
+        answer = """{"message":"Resource not accessible by personal access token"}"""
+
+        val error = failedComment() as WriteForbiddenException
+
+        assertTrue(error.message.orEmpty(), error.message.orEmpty().startsWith("The GitHub token isn't allowed to change issues in"))
+        assertEquals("http://127.0.0.1:${server.address.port}/settings/personal-access-tokens", error.tokenPageUrl)
+        assertEquals(WriteAccess.DENIED, writer.canWrite(project))
+    }
+
+    fun testARefusalOnOneRepositoryLeavesOthersAlone() {
+        signIn()
+        status = 403
+        answer = """{"message":"Resource not accessible by personal access token"}"""
+        failedComment()
+
+        settings.repositoryOverride = "127.0.0.1/octocat/other"
+
+        assertEquals(WriteAccess.UNKNOWN, writer.canWrite(project))
+    }
+
+    fun testAddingTheAccountAgainGivesItANewChance() {
+        signIn()
+        status = 403
+        answer = """{"message":"Resource not accessible by personal access token"}"""
+        failedComment()
+
+        accounts.remove(accounts.accounts.single())
+        signIn()
+
+        assertEquals(WriteAccess.UNKNOWN, writer.canWrite(project))
+    }
+
+    fun testALockedIssueDoesNotTurnWritesOff() {
+        signIn()
+        status = 403
+        answer = """{"message":"Unable to create comment because issue is locked."}"""
+
+        val error = failedComment()
+
+        assertEquals("GitHub refused the change (403): Unable to create comment because issue is locked.", error?.message)
+        assertEquals(WriteAccess.UNKNOWN, writer.canWrite(project))
+    }
+
+    fun testARateLimitDoesNotTurnWritesOff() {
+        signIn()
+        status = 403
+        answer = """{"message":"You have exceeded a secondary rate limit."}"""
+
+        assertTrue(failedComment() is RateLimitedException)
+        assertEquals(WriteAccess.UNKNOWN, writer.canWrite(project))
     }
 
     fun testARefusedTokenIsReportedAsSuch() {

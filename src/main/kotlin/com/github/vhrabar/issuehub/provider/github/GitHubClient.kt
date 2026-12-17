@@ -54,6 +54,8 @@ class GitHubApiException(
     val status: Int? = null,
     /** When GitHub will answer again; set only when the refusal was a rate limit. */
     val rateLimitResetAt: Instant? = null,
+    /** Whether GitHub named the token's permissions as the reason, rather than the request or the issue. */
+    val blamesToken: Boolean = false,
 ) : Exception(message)
 
 /**
@@ -769,9 +771,16 @@ internal class GitHubClient(
         return if (resetAt != null) {
             GitHubApiException("GitHub rate limit exceeded ($status).", status, resetAt)
         } else {
-            GitHubApiException(describe(response), status)
+            GitHubApiException(describe(response), status, blamesToken = status == 403 && blamesToken(response.body()))
         }
     }
+
+    /**
+     * Whether a 403 is about the token. A locked issue or an archived repository is refused with the
+     * same status, but the wording for a missing permission is fixed: "Resource not accessible by
+     * personal access token", or "by integration" for a GitHub App's token.
+     */
+    private fun blamesToken(body: String): Boolean = errorReason(body)?.startsWith(TOKEN_REFUSAL, ignoreCase = true) == true
 
     private fun describeError(status: Int): String =
         when (status) {
@@ -830,6 +839,9 @@ internal class GitHubClient(
 
         /** Adds `body_html` (and `body_text`) alongside the Markdown source. */
         const val ACCEPT_FULL = "application/vnd.github.full+json"
+
+        /** How every refusal over a token's missing permission starts. */
+        const val TOKEN_REFUSAL = "Resource not accessible by "
 
         /** Where GitHub lists what a classic token was granted; absent for fine-grained ones. */
         const val SCOPES_HEADER = "X-OAuth-Scopes"

@@ -29,6 +29,7 @@ import com.github.vhrabar.issuehub.provider.IssueProvider
 import com.github.vhrabar.issuehub.provider.IssueWriter
 import com.github.vhrabar.issuehub.provider.RateLimitedException
 import com.github.vhrabar.issuehub.provider.WriteAccess
+import com.github.vhrabar.issuehub.provider.WriteForbiddenException
 import com.github.vhrabar.issuehub.provider.WriteOutcomeUnknownException
 import com.github.vhrabar.issuehub.settings.IssueHubAccount
 import com.github.vhrabar.issuehub.settings.IssueHubAccounts
@@ -267,6 +268,13 @@ class GitHubIssueProvider :
     /** One client per server: a user can hold a github.com account and an Enterprise one at once. */
     private val clients = ConcurrentHashMap<String, GitHubClient>()
 
+    /**
+     * Where GitHub refused a write because of the token, by account id and repository: a fine-grained
+     * token is granted access per repository. Kept until the IDE restarts; an account that is added
+     * again gets a new id, and so a new chance.
+     */
+    private val refusedWrites = ConcurrentHashMap.newKeySet<Pair<String, RepoCoordinates>>()
+
     override val identifier = PROVIDER_IDENTIFIER
     override val displayName = "GitHub"
     override val defaultServerUrl = DEFAULT_SERVER_URL
@@ -387,10 +395,14 @@ class GitHubIssueProvider :
         )
     }
 
-    /** Without an account GitHub takes no changes at all; with one, it depends on the token's scopes. */
+    /**
+     * Without an account GitHub takes no changes at all; with one, it depends on the token's scopes,
+     * and on whether GitHub has already refused it for this repository.
+     */
     override fun canWrite(project: Project): WriteAccess {
         val repo = detect(project) ?: return WriteAccess.DENIED
         val account = accountOn(repo) ?: return WriteAccess.DENIED
+        if (account.id to repo in refusedWrites) return WriteAccess.DENIED
         return when (account.canWriteIssues) {
             true -> WriteAccess.ALLOWED
             false -> WriteAccess.DENIED
@@ -452,13 +464,17 @@ class GitHubIssueProvider :
     ): T {
         val repo = detect(project) ?: throw GitHubApiException(IssueHubBundle["write.noRepository"])
         if (issue != null && !issue.isIn(repo)) throw GitHubApiException(IssueHubBundle["write.otherRepository", repo])
-        val (client, token) = session(repo)
-        if (token.isNullOrBlank()) {
+        val (client, token, account) = session(repo)
+        if (account == null || token.isNullOrBlank()) {
             throw AuthenticationRequiredException(AuthenticationRequiredException.Reason.MISSING, IssueHubBundle["write.noAccount"])
         }
         return try {
             action(repo, client, token)
         } catch (e: GitHubApiException) {
+            if (e.blamesToken) {
+                refusedWrites += account.id to repo
+                throw WriteForbiddenException(IssueHubBundle["write.forbidden", repo], permissionsPageUrl(account.serverUrl), e)
+            }
             throw e.asProviderFailure(hasToken = true)
         }
     }
@@ -549,6 +565,9 @@ class GitHubIssueProvider :
         const val PROVIDER_IDENTIFIER = "github"
 
         const val DEFAULT_SERVER_URL = "https://api.github.com"
+
+        /** Where the permissions of fine-grained tokens are changed. */
+        internal fun permissionsPageUrl(serverUrl: String): String = "${webUrl(serverUrl)}/settings/personal-access-tokens"
 
         /** Either spelling lets a token read project boards; `read:project` is the one to ask for. */
         private val PROJECT_SCOPES = listOf("read:project", "project")

@@ -42,6 +42,18 @@ class GitHubTokenScopesTest {
         )
     }
 
+    @Test
+    fun `permissions are changed on the account's own server`() {
+        assertEquals(
+            "https://github.com/settings/personal-access-tokens",
+            GitHubIssueProvider.permissionsPageUrl("https://api.github.com"),
+        )
+        assertEquals(
+            "https://github.corp.test/settings/personal-access-tokens",
+            GitHubIssueProvider.permissionsPageUrl("https://github.corp.test/api/v3"),
+        )
+    }
+
     /** Enterprise serves its API under `/api/v3` and its pages from the host itself. */
     @Test
     fun `an enterprise api root resolves back to its own site`() {
