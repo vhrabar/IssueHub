@@ -10,6 +10,7 @@
 - Preview next to Write in the comment box shows the comment as GitHub will render it, links to issues and people included. It asks GitHub to render it, so it needs a connection.
 - "Close as completed", "Close as not planned" and "Reopen" next to the comment button. The tab, its icon and the issue list follow straight away, so a closed issue leaves a list of open ones. "Close with comment" posts what is in the box first; if the comment goes through and closing doesn't, the box is cleared and only the close is left to try again.
 - "Edit" in the sidebar's Assignees, Labels and Milestone headings. Tick what the issue should have and it is saved when the popup closes, in one request, or not at all if nothing changed. The sidebar and the issue list follow straight away. GitHub ignores these changes from someone without triage or push access instead of refusing them, so the sidebar says when that happened.
+- "New Issue…"" in the tool window files an issue with a title, a Markdown description with the same preview as comments, and labels, assignees and a milestone. The dialog stays open until GitHub answers, so a failure keeps everything typed. The new issue opens in a tab, and joins the list when it matches the filters.
 
 - The accounts page shows whether each account is "Read-only" or "Read & write". GitHub doesn't say for fine-grained tokens, so those show "Write access is checked on first write".
 

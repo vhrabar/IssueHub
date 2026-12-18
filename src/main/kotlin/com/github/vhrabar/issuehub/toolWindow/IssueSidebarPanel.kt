@@ -251,7 +251,7 @@ internal class IssueSidebarPanel(
         val editor = editor ?: return
         val picked = issue.labels.mapTo(LinkedHashSet()) { it.name }
         val group = DefaultActionGroup()
-        labelChoices(editor.options(), issue).forEach { label ->
+        labelChoices(editor.options(), issue.labels).forEach { label ->
             group.add(toggleAction(label.name, { label.name in picked }) { if (!picked.add(label.name)) picked.remove(label.name) })
         }
         showEditPopup(IssueHubBundle["detail.sidebar.labels"], group, link) { labelsChange(issue, picked) }
@@ -264,7 +264,7 @@ internal class IssueSidebarPanel(
         val editor = editor ?: return
         val picked = issue.assignees.mapTo(LinkedHashSet()) { it.login }
         val group = DefaultActionGroup()
-        assigneeChoices(editor.options(), issue).forEach { login ->
+        assigneeChoices(editor.options(), issue.assignees.map { it.login }).forEach { login ->
             val ticked = { picked.any { it.equals(login, ignoreCase = true) } }
             group.add(
                 toggleAction(login, ticked) {
@@ -284,7 +284,7 @@ internal class IssueSidebarPanel(
         var picked = issue.milestone
         val group = DefaultActionGroup()
         group.add(toggleAction(IssueHubBundle["detail.sidebar.noMilestone"], { picked == null }, keepOpen = false) { picked = null })
-        milestoneChoices(editor.options(), issue).forEach { milestone ->
+        milestoneChoices(editor.options(), issue.milestone).forEach { milestone ->
             group.add(
                 toggleAction(milestone.title, { picked?.number == milestone.number }, keepOpen = false) { picked = milestone },
             )

@@ -9,8 +9,10 @@ import com.github.vhrabar.issuehub.model.IssueQuery
 import com.github.vhrabar.issuehub.model.optionsFrom
 import com.github.vhrabar.issuehub.provider.AuthenticationRequiredException
 import com.github.vhrabar.issuehub.provider.IssueProvider
+import com.github.vhrabar.issuehub.provider.IssueWriter
 import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
 import com.github.vhrabar.issuehub.provider.RateLimitedException
+import com.github.vhrabar.issuehub.provider.WriteAccess
 import com.github.vhrabar.issuehub.settings.IssueHubConfigurable
 import com.github.vhrabar.issuehub.settings.IssueHubRepositoryConfigurable
 import com.github.vhrabar.issuehub.settings.IssueHubSettings
@@ -192,6 +194,12 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
         private var rateLimitedUntil: Instant? = null
         private val autoRefreshAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
 
+        private val newIssueButton =
+            JButton(IssueHubBundle["toolWindow.newIssue"]).apply {
+                isVisible = false
+                addActionListener { createIssue() }
+            }
+
         private val filterBar =
             IssueFilterBar(this, buildActions()) { refresh(reloadOptions = false) }
 
@@ -254,6 +262,7 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
 
         private fun buildActions(): JBPanel<*> {
             val actions = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0))
+            actions.add(newIssueButton)
             actions.add(
                 JButton(IssueHubBundle["toolWindow.refresh"]).apply {
                     addActionListener { refresh(reloadOptions = true) }
@@ -265,6 +274,26 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                 },
             )
             return actions
+        }
+
+        /** The provider that may file an issue for this project now, or null when there is none. */
+        private fun issueWriter(): IssueWriter? {
+            val writer = IssueProvider.firstApplicable(project) as? IssueWriter ?: return null
+            return writer.takeIf { it.canWrite(project) != WriteAccess.DENIED }
+        }
+
+        /**
+         * Files an issue, then opens it and lists it, if the list's filters take it, where its sort order
+         * puts it; anything else is left to the next reload.
+         */
+        private fun createIssue() {
+            val writer = issueWriter() ?: return
+            val dialog = NewIssueDialog(project, writer, shownOptions())
+            if (!dialog.showAndGet()) return
+            val update = dialog.created ?: return
+            // Opened first, so the new tab hears about the fields the tracker skipped.
+            IssueVirtualFile.open(project, update.issue)
+            project.messageBus.syncPublisher(IssueChangeListener.TOPIC).issueChanged(update)
         }
 
         /** Reloads on the way back: the accounts page is where a token is added or dropped. */
@@ -397,6 +426,7 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
             lastAttemptAt = Instant.now()
             val provider = IssueProvider.firstApplicable(project)
             showSource(provider)
+            newIssueButton.isVisible = issueWriter() != null
             if (provider == null) {
                 showStatus(
                     IssueHubBundle["toolWindow.noProvider"],

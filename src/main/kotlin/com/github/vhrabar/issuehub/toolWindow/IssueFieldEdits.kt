@@ -12,28 +12,28 @@ import com.github.vhrabar.issuehub.model.MilestoneChange
 /*
  * What the sidebar's edit popups offer, and the change a selection in them amounts to.
  *
- * Choices are the provider's values plus whatever the issue already has: only the first page of
- * each is listed, and a value missing from it must not be dropped when the user saves.
+ * Choices are the provider's values plus whatever is already picked: only the first page of each
+ * is listed, and a value missing from it must not be dropped when the user saves.
  */
 
 internal fun labelChoices(
     options: IssueFilterOptions,
-    issue: Issue,
-): List<IssueLabel> = (issue.labels + options.labels).distinctBy { it.name.lowercase() }.sortedBy { it.name.lowercase() }
+    current: List<IssueLabel>,
+): List<IssueLabel> = (current + options.labels).distinctBy { it.name.lowercase() }.sortedBy { it.name.lowercase() }
 
 internal fun assigneeChoices(
     options: IssueFilterOptions,
-    issue: Issue,
+    current: List<String>,
 ): List<String> =
     withCurrentUserFirst(
-        (issue.assignees.map { it.login } + options.assignees).distinctBy { it.lowercase() }.sortedBy { it.lowercase() },
+        (current + options.assignees).distinctBy { it.lowercase() }.sortedBy { it.lowercase() },
         options.currentUser,
     )
 
 internal fun milestoneChoices(
     options: IssueFilterOptions,
-    issue: Issue,
-): List<IssueMilestone> = (listOfNotNull(issue.milestone) + options.milestones).distinctBy { it.number }.sortedBy { it.title.lowercase() }
+    current: IssueMilestone?,
+): List<IssueMilestone> = (listOfNotNull(current) + options.milestones).distinctBy { it.number }.sortedBy { it.title.lowercase() }
 
 /** The labels change for [picked], or null when it is what the issue already has. Names ignore case, as GitHub's do. */
 internal fun labelsChange(

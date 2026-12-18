@@ -299,6 +299,8 @@ internal class IssueDetailPanel(
     private fun applyChange(update: IssueUpdate) {
         if (!issue.isSameAs(update.issue)) return
         issue = update.issue
+        // What the tracker skipped, whether from the sidebar or from filing the issue in the first place.
+        ignoredFieldsText(update.ignoredFields)?.let(sidebar::showNotice)
         renderHeader()
         refreshWriteControls()
         when {
@@ -355,7 +357,6 @@ internal class IssueDetailPanel(
                 result
                     .onSuccess { update ->
                         project.messageBus.syncPublisher(IssueChangeListener.TOPIC).issueChanged(update)
-                        sidebar.showNotice(ignoredFieldsText(update.ignoredFields))
                     }.onFailure {
                         sidebar.showNotice(describeFailure(it, provider.displayName))
                         if (it is WriteForbiddenException) {

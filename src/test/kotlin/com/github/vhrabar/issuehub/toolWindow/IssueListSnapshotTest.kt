@@ -154,6 +154,27 @@ class IssueListSnapshotTest {
         assertEquals(listOf(5, 4), listOfIssues(5, 4, nextPage = 2).withChanged(issue(3)).ids)
     }
 
+    /** A new issue is the newest, so it heads a newest-first list and ends an oldest-first one. */
+    @Test
+    fun `a new issue goes where the sort order puts it`() {
+        assertEquals(listOf(9, 5, 4), listOfIssues(5, 4).withChanged(issue(9)).ids)
+        assertEquals(
+            listOf(4, 5, 9),
+            listOfIssues(4, 5, query = IssueQuery(sortDirection = IssueSortDirection.ASC)).withChanged(issue(9)).ids,
+        )
+        // Oldest first with more pages to load: it belongs on the last one.
+        assertEquals(
+            listOf(4, 5),
+            listOfIssues(4, 5, query = IssueQuery(sortDirection = IssueSortDirection.ASC), nextPage = 2).withChanged(issue(9)).ids,
+        )
+    }
+
+    @Test
+    fun `a new issue the filters don't take is left out`() {
+        assertEquals(listOf(5, 4), listOfIssues(5, 4, query = IssueQuery(labels = setOf("bug"))).withChanged(issue(9)).ids)
+        assertEquals(listOf(5, 4), listOfIssues(5, 4, query = IssueQuery(state = IssueStateFilter.CLOSED)).withChanged(issue(9)).ids)
+    }
+
     @Test
     fun `a text search keeps its rows but takes no new ones`() {
         val search = listOfIssues(5, 4, query = IssueQuery(text = "crash"))

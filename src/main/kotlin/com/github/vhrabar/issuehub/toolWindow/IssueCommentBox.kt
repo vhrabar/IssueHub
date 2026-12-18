@@ -16,16 +16,13 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.keymap.KeymapUtil
 import com.intellij.openapi.project.Project
-import com.intellij.ui.ColorUtil
+import com.intellij.openapi.util.Disposer
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBOptionButton
 import com.intellij.ui.components.JBPanel
-import com.intellij.ui.components.JBScrollPane
-import com.intellij.ui.components.JBTabbedPane
-import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import kotlinx.coroutines.runBlocking
@@ -53,7 +50,6 @@ import javax.swing.event.DocumentEvent
  * Hidden when the provider can't write, or the account may not. Whoever shows it calls [refresh]
  * when either may have changed, and when the issue did.
  */
-@Suppress("UnstableApiUsage")
 internal class IssueCommentBox(
     private val project: Project,
     /** The issue as the tab knows it now; its address never changes, the rest may. */
@@ -66,29 +62,16 @@ internal class IssueCommentBox(
     private val drafts = IssueDrafts.getInstance(project)
     private val issueUrl = issue().url
 
-    @VisibleForTesting
-    internal val editor =
-        JBTextArea(drafts[issueUrl], ROWS, 0).apply {
-            lineWrap = true
-            wrapStyleWord = true
-            emptyText.text = IssueHubBundle["comment.placeholder"]
+    private val markdown =
+        MarkdownEditor(project, { writer }, drafts[issueUrl], IssueHubBundle["comment.placeholder"], ROWS).also {
+            Disposer.register(this, it)
         }
 
-    private val editorScroll = JBScrollPane(editor)
-    private val preview = IssueHtmlPane()
-    private val previewScroll = JBScrollPane(preview).apply { preferredSize = editorScroll.preferredSize }
-    private val tabs =
-        JBTabbedPane().apply {
-            addTab(IssueHubBundle["comment.write"], editorScroll)
-            addChangeListener { if (selectedComponent == previewScroll) renderPreview() }
-        }
+    @get:VisibleForTesting
+    internal val editor get() = markdown.textArea
 
-    /** Guards against a slow preview landing after the text was changed and previewed again. */
-    private var previewId = 0
-
-    @VisibleForTesting
-    internal var isRendering = false
-        private set
+    @get:VisibleForTesting
+    internal val isRendering get() = markdown.isRendering
 
     private val submitButton = JButton(IssueHubBundle["comment.submit"])
 
@@ -119,7 +102,7 @@ internal class IssueCommentBox(
                 JBUI.Borders.customLineTop(JBColor.border()),
                 JBUI.Borders.empty(GAP, PADDING),
             )
-        add(tabs, BorderLayout.CENTER)
+        add(markdown, BorderLayout.CENTER)
         add(footer(), BorderLayout.SOUTH)
 
         val shortcut = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, Toolkit.getDefaultToolkit().menuShortcutKeyMaskEx)
@@ -181,56 +164,19 @@ internal class IssueCommentBox(
     private fun refreshAccess() {
         val writer = writer
         isVisible = writer != null && (refused || writer.canWrite(project) != WriteAccess.DENIED)
-        val previews = writer?.previewsMarkdown == true
-        val shown = tabs.indexOfComponent(previewScroll) >= 0
-        if (previews && !shown) tabs.addTab(IssueHubBundle["comment.preview"], previewScroll)
-        if (!previews && shown) tabs.remove(previewScroll)
+        markdown.refreshPreviewTab()
     }
 
     @get:VisibleForTesting
-    internal val offersPreview: Boolean get() = tabs.indexOfComponent(previewScroll) >= 0
+    internal val offersPreview: Boolean get() = markdown.offersPreview
 
     @VisibleForTesting
-    internal fun showTab(previewing: Boolean) {
-        tabs.selectedComponent = if (previewing) previewScroll else editorScroll
-    }
+    internal fun showTab(previewing: Boolean) = markdown.showTab(previewing)
 
     @get:VisibleForTesting
-    internal val previewHtml: String get() = preview.text
+    internal val previewHtml: String get() = markdown.previewHtml
 
-    /** Asks the tracker to render the text. A failure only replaces the preview; the text stays as it is. */
-    private fun renderPreview() {
-        val writer = writer ?: return
-        val text = editor.text
-        val id = ++previewId
-        if (text.isBlank()) {
-            showPreview(muted(IssueHubBundle["comment.preview.empty"]))
-            return
-        }
-        isRendering = true
-        showPreview(muted(IssueHubBundle["comment.preview.loading"]))
-        ApplicationManager.getApplication().executeOnPooledThread {
-            val result = runCatching { runBlocking { writer.renderMarkdown(project, text) } }
-            ApplicationManager.getApplication().invokeLater {
-                if (id != previewId) return@invokeLater
-                isRendering = false
-                result
-                    .onSuccess(::showPreview)
-                    .onFailure {
-                        val reason = describeFailure(it, (writer as? IssueProvider)?.displayName.orEmpty())
-                        showPreview(muted(IssueHubBundle["comment.preview.error", escapeHtml(reason)]))
-                    }
-            }
-        }
-    }
-
-    private fun showPreview(html: String) {
-        preview.text = "<html><body>$html</body></html>"
-    }
-
-    private fun muted(text: String) = "<div style=\"color:${ColorUtil.toHtmlColor(UIUtil.getContextHelpForeground())}\">$text</div>"
-
-    override fun dispose() = preview.dispose()
+    override fun dispose() = Unit
 
     @get:VisibleForTesting
     internal val errorText: String? get() = errorLabel.text.takeIf { errorLabel.isVisible }

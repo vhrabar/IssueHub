@@ -54,15 +54,15 @@ class IssueFieldEditsTest : BasePlatformTestCase() {
         val options =
             IssueFilterOptions(labels = listOf(IssueLabel("docs"), IssueLabel("BUG")), assignees = listOf("hubot"), milestones = listOf(v2))
 
-        assertEquals(listOf("bug", "docs", "ui"), labelChoices(options, issue).map { it.name })
-        assertEquals(listOf("hubot", "mona"), assigneeChoices(options, issue))
-        assertEquals(listOf(v1, v2), milestoneChoices(options, issue))
+        assertEquals(listOf("bug", "docs", "ui"), labelChoices(options, issue.labels).map { it.name })
+        assertEquals(listOf("hubot", "mona"), assigneeChoices(options, listOf("mona")))
+        assertEquals(listOf(v1, v2), milestoneChoices(options, v1))
     }
 
     fun testTheCurrentUserComesFirstAmongAssignees() {
         assertEquals(
             listOf("zed", "hubot", "mona"),
-            assigneeChoices(IssueFilterOptions(assignees = listOf("hubot"), currentUser = "zed"), issue),
+            assigneeChoices(IssueFilterOptions(assignees = listOf("hubot"), currentUser = "zed"), listOf("mona")),
         )
     }
 
