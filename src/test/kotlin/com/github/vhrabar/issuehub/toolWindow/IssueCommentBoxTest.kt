@@ -162,7 +162,60 @@ class IssueCommentBoxTest : BasePlatformTestCase() {
     private fun IssueCommentBox.waitForWrite() = PlatformTestUtil.waitWithEventsDispatching("the write didn't finish", { !isSending }, 10)
 
     fun testAnOpenIssueCanBeClosedEitherWay() {
-        assertEquals(listOf("Close as completed", "Close as not planned"), box().stateChoices)
+        assertEquals(listOf("Close as completed", "Close as not planned", "Close with comment"), box().stateChoices)
+    }
+
+    fun testClosingWithACommentNeedsText() {
+        val box = box()
+        assertFalse(box.offersCloseWithComment())
+
+        box.editor.text = "Fixed in #8."
+
+        assertTrue(box.offersCloseWithComment())
+    }
+
+    fun testClosingWithACommentPostsItFirst() {
+        val box = box()
+        box.editor.text = "Fixed in #8."
+
+        box.closeWithComment()
+        box.waitForWrite()
+
+        assertEquals(listOf("Fixed in #8."), writer.posted)
+        assertEquals(listOf(IssueStateChange.Close(IssueCloseReason.COMPLETED)), writer.stateChanges)
+        assertEquals(listOf(listOf<IssueTimelineItem>(comment), emptyList()), updates.map { it.events })
+        assertEquals(IssueState.CLOSED, updates.last().issue.state)
+        assertEquals("", drafts[issue.url])
+    }
+
+    fun testAFailedCommentClosesNothing() {
+        writer.answer = Result.failure(IllegalStateException("Issue is locked."))
+        val box = box()
+        box.editor.text = "Fixed in #8."
+
+        box.closeWithComment()
+        box.waitForWrite()
+
+        assertEmpty(writer.stateChanges)
+        assertEquals("Fixed in #8.", box.editor.text)
+        assertEquals("Issue is locked.", box.errorText)
+        assertEmpty(updates)
+    }
+
+    /** Trying again must not post the comment twice, so it counts as posted and only the close is left. */
+    fun testWhenOnlyTheCloseFailsTheCommentStaysPosted() {
+        writer.stateFailure = IllegalStateException("Repository is archived.")
+        val box = box()
+        box.editor.text = "Fixed in #8."
+
+        box.closeWithComment()
+        box.waitForWrite()
+
+        assertEquals("", box.editor.text)
+        assertEquals("", drafts[issue.url])
+        assertEquals(listOf(listOf<IssueTimelineItem>(comment)), updates.map { it.events })
+        assertEquals("The comment was posted, but closing the issue failed: Repository is archived.", box.errorText)
+        assertFalse(box.offersCloseWithComment())
     }
 
     fun testClosingSendsTheReasonAndTellsEveryView() {
@@ -198,7 +251,7 @@ class IssueCommentBoxTest : BasePlatformTestCase() {
 
         assertEquals("Repository is archived.", box.errorText)
         assertEmpty(updates)
-        assertEquals(listOf("Close as completed", "Close as not planned"), box.stateChoices)
+        assertEquals(listOf("Close as completed", "Close as not planned", "Close with comment"), box.stateChoices)
     }
 
     fun testNoStateButtonForAStateTheTrackerCantSet() {

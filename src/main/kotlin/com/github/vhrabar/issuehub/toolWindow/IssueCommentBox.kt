@@ -5,6 +5,7 @@ import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueCloseReason
 import com.github.vhrabar.issuehub.model.IssueState
 import com.github.vhrabar.issuehub.model.IssueStateChange
+import com.github.vhrabar.issuehub.model.IssueTimelineItem
 import com.github.vhrabar.issuehub.model.IssueUpdate
 import com.github.vhrabar.issuehub.provider.IssueProvider
 import com.github.vhrabar.issuehub.provider.IssueWriter
@@ -43,7 +44,7 @@ import javax.swing.event.DocumentEvent
 /**
  * A comment box under the thread. Ctrl+Enter, or Cmd+Enter on macOS, posts it. A Preview tab shows
  * the comment as the tracker will render it, when the tracker can say. Beside the comment button,
- * another one closes the issue, as completed or as not planned, or reopens it.
+ * another one closes the issue, as completed or as not planned, or with the comment typed, or reopens it.
  *
  * The text goes to [IssueDrafts] as it is typed and only leaves it once the tracker has the comment,
  * so a failed post keeps it, even when the tab is closed meanwhile. The posted comment reaches the
@@ -93,8 +94,12 @@ internal class IssueCommentBox(
 
     private val closeAsCompleted = stateAction("state.close.completed", IssueStateChange.Close(IssueCloseReason.COMPLETED))
     private val closeAsNotPlanned = stateAction("state.close.notPlanned", IssueStateChange.Close(IssueCloseReason.NOT_PLANNED))
+    private val closeWithComment =
+        object : AbstractAction(IssueHubBundle["state.close.withComment"]) {
+            override fun actionPerformed(event: ActionEvent) = closeWithComment()
+        }
     private val reopen = stateAction("state.reopen", IssueStateChange.Reopen)
-    private val stateButton = JBOptionButton(closeAsCompleted, arrayOf(closeAsNotPlanned))
+    private val stateButton = JBOptionButton(closeAsCompleted, arrayOf(closeAsNotPlanned, closeWithComment))
 
     private val errorLabel = JBLabel().apply { foreground = UIUtil.getErrorForeground() }
 
@@ -244,15 +249,48 @@ internal class IssueCommentBox(
             }
 
     @VisibleForTesting
+    internal fun offersCloseWithComment(): Boolean = closeWithComment.isEnabled
+
+    @VisibleForTesting
     internal fun submit() {
         val text = editor.text
         if (text.isBlank()) return
         send({ writer, target -> writer.addComment(project, target, text) }) { comment ->
             drafts.posted(issueUrl, text)
             if (editor.text == text) editor.text = ""
-            showTab(previewing = false)
-            val now = issue()
-            publish(IssueUpdate(now.copy(commentCount = now.commentCount + 1), listOf(comment)))
+            commentPosted(text, comment)
+        }
+    }
+
+    private fun commentPosted(
+        text: String,
+        comment: IssueTimelineItem.Comment,
+    ) {
+        drafts.posted(issueUrl, text)
+        if (editor.text == text) editor.text = ""
+        showTab(previewing = false)
+        val now = issue()
+        publish(IssueUpdate(now.copy(commentCount = now.commentCount + 1), listOf(comment)))
+    }
+
+    /**
+     * Posts the comment, then closes the issue. Nothing is closed when the comment fails. When only
+     * the close fails, the comment is treated as posted, draft and all, so that trying again closes
+     * the issue without posting the comment a second time.
+     */
+    @VisibleForTesting
+    internal fun closeWithComment() {
+        val text = editor.text
+        if (text.isBlank()) return
+        val close = IssueStateChange.Close(IssueCloseReason.COMPLETED)
+        send({ writer, target ->
+            val comment = writer.addComment(project, target, text)
+            comment to runCatching { writer.setState(project, target, close) }
+        }) { (comment, closed) ->
+            commentPosted(text, comment)
+            closed.onSuccess(::publish).onFailure { failure ->
+                writer?.let { showFailure(it, failure) { reason -> IssueHubBundle["state.close.afterComment", reason] } }
+            }
         }
     }
 
@@ -291,9 +329,10 @@ internal class IssueCommentBox(
     private fun showFailure(
         writer: IssueWriter,
         failure: Throwable,
+        explain: (String) -> String = { it },
     ) {
         val forbidden = failure as? WriteForbiddenException
-        showError(describeFailure(failure, (writer as? IssueProvider)?.displayName.orEmpty()), forbidden?.tokenPageUrl)
+        showError(explain(describeFailure(failure, (writer as? IssueProvider)?.displayName.orEmpty())), forbidden?.tokenPageUrl)
         if (forbidden != null && !project.isDisposed) {
             refused = true
             project.messageBus.syncPublisher(IssueChangeListener.TOPIC).writeAccessChanged()
@@ -325,9 +364,10 @@ internal class IssueCommentBox(
         val main = if (closed) reopen else closeAsCompleted
         if (stateButton.action !== main) {
             stateButton.action = main
-            stateButton.options = if (closed) null else arrayOf(closeAsNotPlanned)
+            stateButton.options = if (closed) null else arrayOf(closeAsNotPlanned, closeWithComment)
         }
         listOf(closeAsCompleted, closeAsNotPlanned, reopen).forEach { it.isEnabled = !isSending }
+        closeWithComment.isEnabled = !isSending && editor.text.isNotBlank()
     }
 
     private companion object {
