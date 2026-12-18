@@ -2,12 +2,14 @@
 
 package com.github.vhrabar.issuehub.settings
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.BaseState
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.SimplePersistentStateComponent
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
+import com.intellij.util.xmlb.annotations.XCollection
 import java.util.UUID
 
 /** Serialized form of an account. Tokens are not in here, they stay in the credential store. */
@@ -16,9 +18,14 @@ class AccountEntry : BaseState() {
     var providerId by string()
     var serverUrl by string()
     var login by string()
+
+    /** "true" or "false"; missing when unknown. */
+    var canWriteIssues by string()
 }
 
 class AccountsState : BaseState() {
+    /** The annotation is what gets this saved: a list without a setter is skipped otherwise. */
+    @get:XCollection
     val accounts by list<AccountEntry>()
 
     fun changed() = incrementModificationCount()
@@ -50,26 +57,28 @@ class IssueHubAccounts : SimplePersistentStateComponent<AccountsState>(AccountsS
         serverUrl: String,
         login: String,
         token: String,
+        canWriteIssues: Boolean? = null,
     ): IssueHubAccount {
-        val account = IssueHubAccount(UUID.randomUUID().toString(), providerId, serverUrl, login)
+        val account = IssueHubAccount(UUID.randomUUID().toString(), providerId, serverUrl, login, canWriteIssues)
         state.accounts.add(account.toEntry())
-        state.changed()
+        changed()
         IssueHubSecrets.setToken(account.id, token)
         return account
     }
 
-    /** Updates an account (re-checked login, moved server) and leaves its token where it is. */
+    /** Updates an account (re-checked login or permissions, moved server) and leaves its token where it is. */
     fun update(account: IssueHubAccount) {
         val entry = state.accounts.firstOrNull { it.id == account.id } ?: return
         entry.providerId = account.providerId
         entry.serverUrl = account.serverUrl
         entry.login = account.login
-        state.changed()
+        entry.canWriteIssues = account.canWriteIssues?.toString()
+        changed()
     }
 
     fun remove(account: IssueHubAccount) {
         state.accounts.removeAll { it.id == account.id }
-        state.changed()
+        changed()
         IssueHubSecrets.setToken(account.id, null)
     }
 
@@ -92,12 +101,22 @@ class IssueHubAccounts : SimplePersistentStateComponent<AccountsState>(AccountsS
         return account
     }
 
+    private fun changed() {
+        state.changed()
+        ApplicationManager
+            .getApplication()
+            .messageBus
+            .syncPublisher(AccountsListener.TOPIC)
+            .accountsChanged()
+    }
+
     private fun AccountEntry.toAccount(): IssueHubAccount? =
         IssueHubAccount(
             id = id ?: return null,
             providerId = providerId ?: return null,
             serverUrl = serverUrl ?: return null,
             login = login.orEmpty(),
+            canWriteIssues = canWriteIssues?.toBooleanStrictOrNull(),
         )
 
     private fun IssueHubAccount.toEntry(): AccountEntry =
@@ -106,6 +125,7 @@ class IssueHubAccounts : SimplePersistentStateComponent<AccountsState>(AccountsS
             it.providerId = providerId
             it.serverUrl = serverUrl
             it.login = login
+            it.canWriteIssues = canWriteIssues?.toString()
         }
 
     companion object {

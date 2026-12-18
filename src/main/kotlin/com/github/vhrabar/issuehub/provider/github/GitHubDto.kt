@@ -39,6 +39,7 @@ internal data class GitHubIssueDto(
     val number: Int,
     val title: String,
     val state: String,
+    @SerialName("state_reason") val stateReason: String? = null,
     val body: String? = null,
     @SerialName("body_html") val bodyHtml: String? = null,
     val labels: List<GitHubLabelDto> = emptyList(),

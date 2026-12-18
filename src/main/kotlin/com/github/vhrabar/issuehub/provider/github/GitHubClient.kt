@@ -1,32 +1,50 @@
 package com.github.vhrabar.issuehub.provider.github
 
 import com.github.vhrabar.issuehub.model.AssigneeFilter
+import com.github.vhrabar.issuehub.model.IssueCloseReason
+import com.github.vhrabar.issuehub.model.IssueDraft
+import com.github.vhrabar.issuehub.model.IssueFieldsChange
 import com.github.vhrabar.issuehub.model.IssueQuery
 import com.github.vhrabar.issuehub.model.IssueSortDirection
 import com.github.vhrabar.issuehub.model.IssueSortField
+import com.github.vhrabar.issuehub.model.IssueStateChange
 import com.github.vhrabar.issuehub.model.IssueStateFilter
+import com.github.vhrabar.issuehub.model.MilestoneChange
 import com.github.vhrabar.issuehub.model.MilestoneFilter
 import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
+import com.github.vhrabar.issuehub.provider.WriteOutcomeUnknownException
 import com.intellij.openapi.diagnostic.thisLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import org.jetbrains.annotations.VisibleForTesting
 import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
 import java.net.URI
 import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.net.http.HttpClient
+import java.net.http.HttpConnectTimeoutException
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Duration
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
+import javax.net.ssl.SSLHandshakeException
 import kotlin.collections.filterNot
 import kotlin.time.Duration.Companion.seconds
 
@@ -36,6 +54,8 @@ class GitHubApiException(
     val status: Int? = null,
     /** When GitHub will answer again; set only when the refusal was a rate limit. */
     val rateLimitResetAt: Instant? = null,
+    /** Whether GitHub named the token's permissions as the reason, rather than the request or the issue. */
+    val blamesToken: Boolean = false,
 ) : Exception(message)
 
 /**
@@ -112,6 +132,19 @@ internal fun isTransient(
 
 private val TRANSIENT_STATUSES = setOf(502, 503, 504)
 
+/**
+ * Whether [error] ended a request before any of it left for the server.
+ *
+ * Decides what a failed write may claim: without a connection nothing can have changed, while one
+ * that broke or timed out later may have delivered the write and lost only the answer.
+ */
+internal fun neverSent(error: Throwable?): Boolean =
+    error is HttpConnectTimeoutException ||
+        error is ConnectException ||
+        error is UnknownHostException ||
+        error is NoRouteToHostException ||
+        error is SSLHandshakeException
+
 /** The account behind a token, as `/user` and its headers describe it. */
 internal data class GitHubViewer(
     val login: String,
@@ -121,6 +154,28 @@ internal data class GitHubViewer(
 
 /** `X-OAuth-Scopes` is a comma-separated list, and empty for a token that was granted none. */
 internal fun parseScopes(header: String): List<String> = header.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+
+/**
+ * Whether a token granted [scopes] may change issues, or null when they don't settle it.
+ *
+ * `public_repo` counts although it only covers public repositories. A GitHub App's token can report
+ * an empty list because its permissions aren't scopes, so an empty list only means "nothing" for
+ * the other kinds.
+ */
+internal fun canWriteIssues(
+    token: String,
+    scopes: List<String>?,
+): Boolean? =
+    when {
+        scopes == null -> null
+        scopes.isEmpty() && APP_TOKEN_PREFIXES.any(token::startsWith) -> null
+        else -> WRITE_SCOPES.any { it in scopes }
+    }
+
+private val WRITE_SCOPES = setOf("repo", "public_repo")
+
+/** Tokens a GitHub App acts with, for a user and for an installation. */
+private val APP_TOKEN_PREFIXES = listOf("ghu_", "ghs_")
 
 /** One page of issues, with pull requests already dropped. */
 internal data class GitHubIssuePage(
@@ -146,12 +201,16 @@ internal fun hasNextPage(link: String?): Boolean =
 internal class GitHubClient(
     private val baseUrl: String = "https://api.github.com",
     private val conditionalCache: ConditionalCache = ConditionalCache(),
+    private val requestTimeout: Duration = Duration.ofSeconds(30),
 ) {
     private val http: HttpClient =
         HttpClient
             .newBuilder()
             .connectTimeout(Duration.ofSeconds(20))
             .build()
+
+    /** The scopes each token was last seen with, by the token's digest. */
+    private val scopesByToken = ConcurrentHashMap<String, List<String>>()
 
     private val json =
         Json {
@@ -246,14 +305,24 @@ internal class GitHubClient(
         val response = getResponse(URI.create("$baseUrl/user"), token)
         return GitHubViewer(
             login = json.decodeFromString<GitHubUserDto>(response.body()).login,
-            scopes =
-                response
-                    .headers()
-                    .firstValue(SCOPES_HEADER)
-                    .orElse(null)
-                    ?.let(::parseScopes),
+            scopes = scopesIn(response),
         )
     }
+
+    /**
+     * What [token] may do according to GitHub's latest answer to a GET, or null when no answer said.
+     *
+     * Read off the answers as they arrive: one replayed from [conditionalCache] still carries the
+     * scopes from when it was stored, and they can be edited without the token changing.
+     */
+    fun grantedScopes(token: String): List<String>? = scopesByToken[ConditionalCache.digest(token)]
+
+    private fun scopesIn(response: HttpResponse<String>): List<String>? =
+        response
+            .headers()
+            .firstValue(SCOPES_HEADER)
+            .orElse(null)
+            ?.let(::parseScopes)
 
     /**
      * The pull requests and branches opened for an issue, GitHub's "Development" section.
@@ -311,11 +380,124 @@ internal class GitHubClient(
                     put("number", number)
                 }
             }
-        val response = post(graphQlUri(), token, json.encodeToString(JsonObject.serializer(), payload), decode)
+        val response = postQuery(graphQlUri(), token, json.encodeToString(JsonObject.serializer(), payload), decode)
         return response.data?.repository?.issue
             ?: throw GitHubApiException(
                 response.errors.firstOrNull()?.message ?: "GitHub GraphQL returned no data for issue #$number.",
             )
+    }
+
+    /**
+     * [markdown] as GitHub renders it in [repo], where `#123` and `@login` become links. It only
+     * reads, so it is sent like a GraphQL query, retries included.
+     */
+    suspend fun renderMarkdown(
+        repo: RepoCoordinates,
+        token: String?,
+        markdown: String,
+    ): String {
+        val payload =
+            buildJsonObject {
+                put("text", markdown)
+                put("mode", "gfm")
+                put("context", "${repo.owner}/${repo.name}")
+            }
+        return postQuery(URI.create("$baseUrl/markdown"), token, json.encodeToString(JsonObject.serializer(), payload)) { it }
+    }
+
+    /** Posts a comment, answered in the same shape a comment has in the timeline. */
+    suspend fun addComment(
+        repo: RepoCoordinates,
+        token: String?,
+        number: Int,
+        body: String,
+    ): GitHubTimelineEventDto {
+        val uri = URI.create("${issueUri(repo, number)}/comments")
+        return write("POST", uri, token, repo, number, buildJsonObject { put("body", body) }) {
+            // Only the timeline names its entries; a comment on its own doesn't say it is one.
+            json.decodeFromString<GitHubTimelineEventDto>(it).copy(event = "commented")
+        }
+    }
+
+    suspend fun setState(
+        repo: RepoCoordinates,
+        token: String?,
+        number: Int,
+        change: IssueStateChange,
+    ): GitHubIssueDto =
+        updateIssue(
+            repo,
+            token,
+            number,
+            buildJsonObject {
+                when (change) {
+                    is IssueStateChange.Close -> {
+                        put("state", "closed")
+                        put("state_reason", change.reason.apiParam())
+                    }
+
+                    IssueStateChange.Reopen -> {
+                        put("state", "open")
+                        put("state_reason", "reopened")
+                    }
+                }
+            },
+        )
+
+    /**
+     * Replaces whichever fields [change] names, all in one request.
+     *
+     * Without push access GitHub drops label and assignee changes and still answers 200, so the
+     * caller has to compare the returned issue with what it asked for.
+     */
+    suspend fun updateFields(
+        repo: RepoCoordinates,
+        token: String?,
+        number: Int,
+        change: IssueFieldsChange,
+    ): GitHubIssueDto =
+        updateIssue(
+            repo,
+            token,
+            number,
+            buildJsonObject {
+                change.title?.let { put("title", it) }
+                change.labels?.let { put("labels", it.toJsonArray()) }
+                change.assignees?.let { put("assignees", it.toJsonArray()) }
+                when (val milestone = change.milestone) {
+                    null -> Unit
+
+                    // An explicit null takes the milestone away; leaving the key out wouldn't.
+                    MilestoneChange.Clear -> put("milestone", JsonNull)
+
+                    is MilestoneChange.Set -> put("milestone", milestone.milestone.number)
+                }
+            },
+        )
+
+    private suspend fun updateIssue(
+        repo: RepoCoordinates,
+        token: String?,
+        number: Int,
+        changes: JsonObject,
+    ): GitHubIssueDto = write("PATCH", issueUri(repo, number), token, repo, number, changes) { json.decodeFromString<GitHubIssueDto>(it) }
+
+    /** Files [draft]. As with [updateFields], GitHub may leave out fields the user can't set. */
+    suspend fun createIssue(
+        repo: RepoCoordinates,
+        token: String?,
+        draft: IssueDraft,
+    ): GitHubIssueDto {
+        val payload =
+            buildJsonObject {
+                put("title", draft.title)
+                if (draft.body.isNotBlank()) put("body", draft.body)
+                if (draft.labels.isNotEmpty()) put("labels", draft.labels.toJsonArray())
+                if (draft.assignees.isNotEmpty()) put("assignees", draft.assignees.toJsonArray())
+                draft.milestone?.let { put("milestone", it.number) }
+            }
+        val uri = URI.create("$baseUrl/repos/${repo.owner}/${repo.name}/issues")
+        return write("POST", uri, token, repo, null, payload) { json.decodeFromString<GitHubIssueDto>(it) }
     }
 
     suspend fun fetchLabels(
@@ -429,19 +611,11 @@ internal class GitHubClient(
         withContext(Dispatchers.IO) {
             val key = ConditionalCache.key(uri, accept, token)
             val cached = conditionalCache.get(key)
-            val requestBuilder =
-                HttpRequest
-                    .newBuilder(uri)
-                    .timeout(Duration.ofSeconds(30))
-                    .header("Accept", accept)
-                    .header("X-GitHub-Api-Version", "2026-03-10")
-                    .GET()
-            if (!token.isNullOrBlank()) {
-                requestBuilder.header("Authorization", "Bearer $token")
-            }
+            val requestBuilder = requestTo(uri, token, accept).GET()
             cached?.let(ConditionalCache::etagOf)?.let { requestBuilder.header(ConditionalCache.IF_NONE_MATCH_HEADER, it) }
 
-            val response = send(requestBuilder.build())
+            val response = send(requestBuilder.build(), retry = true)
+            scopesIn(response)?.let { scopesByToken[key.tokenDigest] = it }
             if (response.statusCode() == HTTP_NOT_MODIFIED && cached != null) {
                 return@withContext cached
             }
@@ -455,8 +629,11 @@ internal class GitHubClient(
             response
         }
 
-    /** GraphQL is one POST to one address; the query travels in the body rather than the path. */
-    private suspend fun <T> post(
+    /**
+     * GraphQL is one POST to one address; the query travels in the body rather than the path.
+     * It only reads, so it may be retried like a GET.
+     */
+    private suspend fun <T> postQuery(
         uri: URI,
         token: String?,
         body: String,
@@ -464,17 +641,12 @@ internal class GitHubClient(
     ): T =
         withContext(Dispatchers.IO) {
             val request =
-                HttpRequest
-                    .newBuilder(uri)
-                    .timeout(Duration.ofSeconds(30))
-                    .header("Accept", ACCEPT_JSON)
+                requestTo(uri, token, ACCEPT_JSON)
                     .header("Content-Type", "application/json")
-                    .header("X-GitHub-Api-Version", "2026-03-10")
-                    .apply { if (!token.isNullOrBlank()) header("Authorization", "Bearer $token") }
                     .POST(HttpRequest.BodyPublishers.ofString(body))
                     .build()
 
-            val response = send(request)
+            val response = send(request, retry = true)
             if (response.statusCode() !in 200..299) {
                 thisLogger().warn("POST:GitHub API returned ${response.statusCode()} for ${uri.path}")
                 throw failure(response)
@@ -484,12 +656,104 @@ internal class GitHubClient(
         }
 
     /**
-     * Sends [request], turning a failure to reach the server into [NetworkUnavailableException],
-     * and sends it once more after [RETRY_DELAY] when the first try failed in a way [isTransient]
-     * says may clear by itself. Every request here only reads, GraphQL's POSTs included, so sending
-     * one twice is harmless.
+     * Sends a change to issue [number] of [repo], or to the repository's issues when that is null.
+     *
+     * It is sent once and never retried. When it may have arrived without GitHub confirming it, it
+     * fails with [WriteOutcomeUnknownException] rather than as an ordinary failure, so nobody is
+     * told that trying again is safe.
      */
-    private suspend fun send(request: HttpRequest): HttpResponse<String> {
+    private suspend fun <T> write(
+        method: String,
+        uri: URI,
+        token: String?,
+        repo: RepoCoordinates,
+        number: Int?,
+        payload: JsonObject,
+        decode: (String) -> T,
+    ): T =
+        withContext(Dispatchers.IO) {
+            val body = json.encodeToString(JsonObject.serializer(), payload)
+            val request =
+                requestTo(uri, token, ACCEPT_FULL)
+                    .header("Content-Type", "application/json")
+                    .method(method, HttpRequest.BodyPublishers.ofString(body))
+                    .build()
+
+            val response =
+                try {
+                    send(request, retry = false)
+                } catch (e: NetworkUnavailableException) {
+                    if (neverSent(e.cause)) throw e
+                    forgetIssue(repo, number)
+                    throw unconfirmed(uri, e)
+                }
+            val status = response.statusCode()
+            if (status !in 200..299) {
+                thisLogger().warn("$method:GitHub API returned $status for ${uri.path}")
+                if (status >= 500) {
+                    forgetIssue(repo, number)
+                    throw unconfirmed(uri, GitHubApiException(describeWriteError(response), status))
+                }
+                throw failure(response, ::describeWriteError)
+            }
+
+            forgetIssue(repo, number)
+            try {
+                decode(response.body())
+            } catch (e: SerializationException) {
+                // Accepted, but the answer can't be read, so there is nothing to update the views with.
+                throw unconfirmed(uri, e)
+            }
+        }
+
+    private fun unconfirmed(
+        uri: URI,
+        cause: Throwable,
+    ) = WriteOutcomeUnknownException(uri.host, "${uri.host ?: "GitHub"} didn't confirm the change.", cause)
+
+    /**
+     * Drops the stored answers a write to issue [number] makes out of date: the issue with
+     * everything below it, and every list it could appear in. Searches span repositories, so all
+     * of them go; the price is one full download each.
+     */
+    private fun forgetIssue(
+        repo: RepoCoordinates,
+        number: Int?,
+    ) {
+        val lists = URI.create("$baseUrl/repos/${repo.owner}/${repo.name}/issues").path
+        val search = URI.create("$baseUrl/search/issues").path
+        val issue = number?.let { "$lists/$it" }
+        conditionalCache.removeIf { key ->
+            val path = key.uri.path
+            path == lists || path == search || (issue != null && (path == issue || path.startsWith("$issue/")))
+        }
+    }
+
+    /** What every request to GitHub carries, whichever method it ends up using. */
+    private fun requestTo(
+        uri: URI,
+        token: String?,
+        accept: String,
+    ): HttpRequest.Builder =
+        HttpRequest
+            .newBuilder(uri)
+            .timeout(requestTimeout)
+            .header("Accept", accept)
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .apply { if (!token.isNullOrBlank()) header("Authorization", "Bearer $token") }
+
+    /**
+     * Sends [request], turning a failure to reach the server into [NetworkUnavailableException].
+     *
+     * With [retry], it is sent once more after [RETRY_DELAY] when the first try failed in a way
+     * [isTransient] says may clear by itself. Only pass true for a request that just reads: one that
+     * timed out may still have been carried out, so sending a write again could apply it twice.
+     */
+    private suspend fun send(
+        request: HttpRequest,
+        retry: Boolean,
+    ): HttpResponse<String> {
+        val maxAttempts = if (retry) MAX_ATTEMPTS else 1
         var attempt = 1
         while (true) {
             val response =
@@ -500,14 +764,14 @@ internal class GitHubClient(
                 } catch (e: IOException) {
                     val failure = classifyNetworkFailure(e, request.uri().host)
                     thisLogger().info("${request.method()}:GitHub unreachable for ${request.uri().path} (attempt $attempt): $e")
-                    if (attempt < MAX_ATTEMPTS && isTransient(null, failure)) {
+                    if (attempt < maxAttempts && isTransient(null, failure)) {
                         attempt++
                         delay(RETRY_DELAY)
                         continue
                     }
                     throw failure
                 }
-            if (attempt < MAX_ATTEMPTS && isTransient(response.statusCode())) {
+            if (attempt < maxAttempts && isTransient(response.statusCode())) {
                 thisLogger().info("${request.method()}:GitHub answered ${response.statusCode()} for ${request.uri().path}, retrying")
                 attempt++
                 delay(RETRY_DELAY)
@@ -517,15 +781,25 @@ internal class GitHubClient(
         }
     }
 
-    private fun failure(response: HttpResponse<String>): GitHubApiException {
+    private fun failure(
+        response: HttpResponse<String>,
+        describe: (HttpResponse<String>) -> String = { describeError(it.statusCode()) },
+    ): GitHubApiException {
         val status = response.statusCode()
         val resetAt = rateLimitResetAt(status, { response.headers().firstValue(it).orElse(null) }, response.body(), Instant.now())
         return if (resetAt != null) {
             GitHubApiException("GitHub rate limit exceeded ($status).", status, resetAt)
         } else {
-            GitHubApiException(describeError(status), status)
+            GitHubApiException(describe(response), status, blamesToken = status == 403 && blamesToken(response.body()))
         }
     }
+
+    /**
+     * Whether a 403 is about the token. A locked issue or an archived repository is refused with the
+     * same status, but the wording for a missing permission is fixed: "Resource not accessible by
+     * personal access token", or "by integration" for a GitHub App's token.
+     */
+    private fun blamesToken(body: String): Boolean = errorReason(body)?.startsWith(TOKEN_REFUSAL, ignoreCase = true) == true
 
     private fun describeError(status: Int): String =
         when (status) {
@@ -536,11 +810,57 @@ internal class GitHubClient(
             else -> "GitHub API request failed with status $status."
         }
 
+    /**
+     * A refused write in GitHub's own words, since the reason is specific to what was sent: a locked
+     * conversation, an archived repository, a missing title.
+     */
+    private fun describeWriteError(response: HttpResponse<String>): String {
+        val status = response.statusCode()
+        // GitHub says just "Not Found" to a token that may not write, which helps nobody.
+        if (status == 401 || status == 404) return describeError(status)
+        val reason = errorReason(response.body())
+        return "GitHub refused the change ($status)" + if (reason == null) "." else ": $reason"
+    }
+
+    /** The `message` of an error body and the details in its `errors`, or null when it has neither. */
+    private fun errorReason(body: String): String? {
+        val error =
+            try {
+                json.parseToJsonElement(body) as? JsonObject
+            } catch (_: SerializationException) {
+                null
+            } ?: return null
+        val details = (error["errors"] as? JsonArray).orEmpty().mapNotNull(::errorDetail)
+        return (listOfNotNull(error.text("message")) + details).joinToString("; ").ifBlank { null }
+    }
+
+    /** GitHub lists errors as plain strings or as objects, which may only name a field and a code. */
+    private fun errorDetail(error: JsonElement): String? =
+        when (error) {
+            is JsonPrimitive -> {
+                error.contentOrNull
+            }
+
+            is JsonObject -> {
+                error.text("message")
+                    ?: listOfNotNull(error.text("field"), error.text("code")).joinToString(" ").ifBlank { null }
+            }
+
+            else -> {
+                null
+            }
+        }
+
+    private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+
     private companion object {
         const val ACCEPT_JSON = "application/vnd.github+json"
 
         /** Adds `body_html` (and `body_text`) alongside the Markdown source. */
         const val ACCEPT_FULL = "application/vnd.github.full+json"
+
+        /** How every refusal over a token's missing permission starts. */
+        const val TOKEN_REFUSAL = "Resource not accessible by "
 
         /** Where GitHub lists what a classic token was granted; absent for fine-grained ones. */
         const val SCOPES_HEADER = "X-OAuth-Scopes"
@@ -622,6 +942,14 @@ internal class GitHubClient(
 
         /** Label names and milestone titles may contain spaces, which would split the search term. */
         fun quote(value: String): String = "\"" + value.replace("\"", "") + "\""
+
+        fun Set<String>.toJsonArray(): JsonArray = JsonArray(map(::JsonPrimitive))
+
+        fun IssueCloseReason.apiParam(): String =
+            when (this) {
+                IssueCloseReason.COMPLETED -> "completed"
+                IssueCloseReason.NOT_PLANNED -> "not_planned"
+            }
 
         fun IssueStateFilter.listParam(): String =
             when (this) {

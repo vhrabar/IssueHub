@@ -3,6 +3,7 @@ package com.github.vhrabar.issuehub.toolWindow
 import com.github.vhrabar.issuehub.IssueHubBundle
 import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
 import com.github.vhrabar.issuehub.provider.RateLimitedException
+import com.github.vhrabar.issuehub.provider.WriteOutcomeUnknownException
 import com.intellij.util.text.DateFormatUtil
 
 /**
@@ -28,6 +29,10 @@ internal fun describeFailure(
                 NetworkUnavailableException.Kind.OFFLINE -> IssueHubBundle["network.offline", server]
                 NetworkUnavailableException.Kind.TIMEOUT -> IssueHubBundle["network.timeout", server]
             }
+        }
+
+        is WriteOutcomeUnknownException -> {
+            IssueHubBundle["write.unconfirmed", error.server ?: providerName]
         }
 
         else -> {

@@ -1,0 +1,13 @@
+<!--
+  Loaded only when the IDE's Git plugin is enabled: creating an issue from the selected code needs the
+  file's repository, commit and remotes, which only that plugin knows.
+-->
+<idea-plugin>
+    <actions>
+        <action
+            id="IssueHub.CreateIssueFromSelection"
+            class="com.github.vhrabar.issuehub.git.CreateIssueFromSelectionAction">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

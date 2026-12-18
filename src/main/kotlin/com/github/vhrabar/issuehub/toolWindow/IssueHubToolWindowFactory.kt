@@ -165,8 +165,10 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                 showSource(IssueProvider.firstApplicable(project))
             }
 
-        /** Values the provider enumerated, and values merely seen on issues we've already loaded. */
-        private var providerOptions = IssueFilterOptions()
+        /** Values the provider enumerated, kept where issue tabs can read them too. */
+        private val providerOptions = IssueOptionsStore.getInstance(project)
+
+        /** Values merely seen on issues we've already loaded. */
         private var discoveredOptions = IssueFilterOptions()
 
         /** Guards against a slow response for an abandoned query overwriting a newer one. */
@@ -190,6 +192,12 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
         private var rateLimitedUntil: Instant? = null
         private val autoRefreshAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
 
+        private val newIssueButton =
+            JButton(IssueHubBundle["toolWindow.newIssue"]).apply {
+                isVisible = false
+                addActionListener { createIssue() }
+            }
+
         private val filterBar =
             IssueFilterBar(this, buildActions()) { refresh(reloadOptions = false) }
 
@@ -207,6 +215,10 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                     }
                 },
             )
+
+            project.messageBus
+                .connect(this)
+                .subscribe(IssueChangeListener.TOPIC, IssueChangeListener { applyChange(it.issue) })
 
             refresh(reloadOptions = true)
             scheduleAutoRefresh()
@@ -248,6 +260,7 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
 
         private fun buildActions(): JBPanel<*> {
             val actions = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0))
+            actions.add(newIssueButton)
             actions.add(
                 JButton(IssueHubBundle["toolWindow.refresh"]).apply {
                     addActionListener { refresh(reloadOptions = true) }
@@ -260,6 +273,8 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
             )
             return actions
         }
+
+        private fun createIssue() = fileNewIssue(project, options = shownOptions())
 
         /** Reloads on the way back: the accounts page is where a token is added or dropped. */
         private fun openAccountSettings() {
@@ -391,6 +406,7 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
             lastAttemptAt = Instant.now()
             val provider = IssueProvider.firstApplicable(project)
             showSource(provider)
+            newIssueButton.isVisible = writableIssueWriter(project) != null
             if (provider == null) {
                 showStatus(
                     IssueHubBundle["toolWindow.noProvider"],
@@ -421,14 +437,14 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                 ApplicationManager.getApplication().invokeLater {
                     if (id != requestId) return@invokeLater
                     refreshing = false
-                    options?.let { providerOptions = it }
+                    options?.let { providerOptions.store(source, it) }
                     result
                         .onSuccess { page ->
                             rateLimitedUntil = null
                             shownSource = source
                             val issues = page.issues
                             discoveredOptions = discoveredOptions.mergedWith(optionsFrom(issues))
-                            filterBar.setOptions(providerOptions.mergedWith(discoveredOptions))
+                            filterBar.setOptions(shownOptions())
                             showIssues(issues, query)
                             rememberPage(query, page)
                         }.onFailure { error ->
@@ -443,6 +459,9 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                 }
             }
         }
+
+        private fun shownOptions(): IssueFilterOptions =
+            (providerOptions.options(shownSource) ?: IssueFilterOptions()).mergedWith(discoveredOptions)
 
         private fun rememberPage(
             query: IssueQuery,
@@ -484,7 +503,7 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                             val shown = (0 until listModel.size()).mapTo(HashSet()) { listModel[it].id }
                             next.issues.filter { it.id !in shown }.forEach(listModel::addElement)
                             discoveredOptions = discoveredOptions.mergedWith(optionsFrom(next.issues))
-                            filterBar.setOptions(providerOptions.mergedWith(discoveredOptions))
+                            filterBar.setOptions(shownOptions())
                             rememberPage(query.copy(page = page), next)
                         }.onFailure {
                             // The rows already loaded stay; only the footer says what went wrong.
@@ -492,6 +511,34 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                             updatePageFooter()
                         }
                 }
+            }
+        }
+
+        /**
+         * Takes over an issue that was just changed, without reading the list again.
+         *
+         * A request already on its way may have been answered before the change, and would put the old
+         * row back, so it is dropped and sent again.
+         */
+        private fun applyChange(issue: Issue) {
+            val shown = lastResult ?: return
+            // The repository setting can change without this list having been reloaded yet, and the
+            // same number is a different issue there.
+            if (IssueProvider.firstApplicable(project)?.sourceLabel(project) != shown.source) return
+            // A failure message or another query's rows may have taken the list's place since.
+            val onScreen = shown.matches(shown.source, filterBar.query) && shownRows() == shown.issues
+            val changed = shown.withChanged(issue)
+            lastResult = changed
+            if (onScreen && changed != shown) {
+                showSnapshot(changed)
+                updatePageFooter()
+            }
+            if (refreshing) {
+                refresh(reloadOptions = true, background = true)
+            } else if (loadingMore) {
+                requestId++
+                loadingMore = false
+                loadMore()
             }
         }
 

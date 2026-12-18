@@ -48,6 +48,12 @@ internal class ConditionalCache(
         entries.remove(key)
     }
 
+    /** Drops every entry whose key matches, whichever account it was read with. */
+    @Synchronized
+    fun removeIf(predicate: (Key) -> Boolean) {
+        entries.keys.removeIf(predicate)
+    }
+
     @get:Synchronized
     val size: Int get() = entries.size
 
@@ -69,7 +75,7 @@ internal class ConditionalCache(
                 .orElse(null)
                 ?.takeIf { it.isNotBlank() }
 
-        private fun digest(token: String?): String {
+        fun digest(token: String?): String {
             if (token.isNullOrBlank()) return ANONYMOUS
             val bytes = MessageDigest.getInstance("SHA-256").digest(token.toByteArray(StandardCharsets.UTF_8))
             return bytes.joinToString("") { "%02x".format(it) }

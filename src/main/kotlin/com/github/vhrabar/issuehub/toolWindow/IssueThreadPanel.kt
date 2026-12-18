@@ -2,13 +2,10 @@ package com.github.vhrabar.issuehub.toolWindow
 
 import com.github.vhrabar.issuehub.IssueHubBundle
 import com.github.vhrabar.issuehub.model.IssueActor
-import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.Disposable
 import com.intellij.ui.ColorUtil
 import com.intellij.ui.JBColor
 import com.intellij.ui.RoundedLineBorder
-import com.intellij.ui.components.JBHtmlPane
-import com.intellij.ui.components.JBHtmlPaneConfiguration
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPanel
 import com.intellij.ui.components.panels.VerticalLayout
@@ -24,7 +21,6 @@ import javax.swing.JComponent
 import javax.swing.Scrollable
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
-import javax.swing.event.HyperlinkEvent
 
 /**
  * The issue as a stack of cards, one per run of history by the same account: the author's avatar
@@ -42,7 +38,7 @@ internal class IssueThreadPanel :
     private val avatarLoader = AvatarLoader(::applyAvatars)
 
     /** Held so they can be disposed: an HTML pane owns platform resources the GC won't reclaim. */
-    private val panes = mutableListOf<JBHtmlPane>()
+    private val panes = mutableListOf<IssueHtmlPane>()
 
     /**
      * Held so a downloaded avatar can replace the initials standing in for it. A repaint alone
@@ -106,19 +102,7 @@ internal class IssueThreadPanel :
         card: IssueThreadCard,
         muted: String,
     ): JComponent {
-        val content =
-            CardContentPane().apply {
-                isEditable = false
-                isOpaque = false
-                border = JBUI.Borders.empty()
-                // GitHub renders every reference as an absolute URL, so there is no base to resolve against.
-                addHyperlinkListener { event ->
-                    if (event.eventType == HyperlinkEvent.EventType.ACTIVATED) {
-                        event.url?.let { BrowserUtil.browse(it) }
-                    }
-                }
-                text = cardContentHtml(card, muted)
-            }
+        val content = IssueHtmlPane().apply { text = cardContentHtml(card, muted) }
         panes += content
 
         return JBPanel<JBPanel<*>>(BorderLayout(JBUI.scale(CARD_GAP), 0)).apply {
@@ -174,26 +158,6 @@ internal class IssueThreadPanel :
     override fun getScrollableTracksViewportWidth(): Boolean = true
 
     override fun getScrollableTracksViewportHeight(): Boolean = false
-
-    /**
-     * A pane that reports the height its text needs at the width it was given.
-     *
-     * A stacked layout asks how big a component wants to be before it hands out any width, and a
-     * text pane left to itself answers with the width of its longest unwrapped line — which would
-     * drag the card off the right edge instead of wrapping inside it.
-     */
-    private class CardContentPane : JBHtmlPane() {
-        /** The pane resolves `<icon src="…">` through this, since it can't be handed a painted icon. */
-        override fun initializePaneConfiguration(builder: JBHtmlPaneConfiguration.Builder) {
-            super.initializePaneConfiguration(builder)
-            builder.iconResolver(ThreadIcons::resolve)
-        }
-
-        override fun getPreferredSize(): Dimension {
-            val preferred = super.getPreferredSize()
-            return if (width > 0) Dimension(width, preferred.height) else preferred
-        }
-    }
 
     private companion object {
         const val CARD_GAP = 8

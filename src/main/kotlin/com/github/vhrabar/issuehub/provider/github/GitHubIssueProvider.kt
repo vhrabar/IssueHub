@@ -5,6 +5,8 @@ import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueActor
 import com.github.vhrabar.issuehub.model.IssueDetail
 import com.github.vhrabar.issuehub.model.IssueDevelopment
+import com.github.vhrabar.issuehub.model.IssueDraft
+import com.github.vhrabar.issuehub.model.IssueFieldsChange
 import com.github.vhrabar.issuehub.model.IssueFilterOptions
 import com.github.vhrabar.issuehub.model.IssueLabel
 import com.github.vhrabar.issuehub.model.IssueLinkedBranch
@@ -15,20 +17,28 @@ import com.github.vhrabar.issuehub.model.IssueProjectField
 import com.github.vhrabar.issuehub.model.IssueProjectItem
 import com.github.vhrabar.issuehub.model.IssueQuery
 import com.github.vhrabar.issuehub.model.IssueState
+import com.github.vhrabar.issuehub.model.IssueStateChange
 import com.github.vhrabar.issuehub.model.IssueTimelineItem
+import com.github.vhrabar.issuehub.model.IssueUpdate
 import com.github.vhrabar.issuehub.model.PullRequestState
 import com.github.vhrabar.issuehub.provider.AccountVerification
 import com.github.vhrabar.issuehub.provider.AuthenticationRequiredException
 import com.github.vhrabar.issuehub.provider.IdeAccountImporter
 import com.github.vhrabar.issuehub.provider.ImportableAccount
 import com.github.vhrabar.issuehub.provider.IssueProvider
+import com.github.vhrabar.issuehub.provider.IssueWriter
 import com.github.vhrabar.issuehub.provider.RateLimitedException
+import com.github.vhrabar.issuehub.provider.WriteAccess
+import com.github.vhrabar.issuehub.provider.WriteForbiddenException
+import com.github.vhrabar.issuehub.provider.WriteOutcomeUnknownException
 import com.github.vhrabar.issuehub.settings.IssueHubAccount
 import com.github.vhrabar.issuehub.settings.IssueHubAccounts
 import com.github.vhrabar.issuehub.settings.IssueHubProjectSettings
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.project.Project
 import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.collections.map
 
@@ -244,15 +254,28 @@ internal fun GitHubApiException.asAuthenticationFailure(hasToken: Boolean): Auth
 internal fun GitHubApiException.asRateLimit(hasToken: Boolean): RateLimitedException? =
     rateLimitResetAt?.let { RateLimitedException(it, authenticated = hasToken, message.orEmpty(), this) }
 
+/** [this] failure as the shared exception the UI has an answer for, or itself when there is none. */
+internal fun GitHubApiException.asProviderFailure(hasToken: Boolean): Exception =
+    asRateLimit(hasToken) ?: asAuthenticationFailure(hasToken) ?: this
+
 private val ANONYMOUS_REFUSALS = setOf(401, 403, 404)
 
 private const val API_REPOS_PATH = "/repos/"
 private const val API_COMMITS_PATH = "/commits/"
 private const val WEB_COMMIT_PATH = "/commit/"
 
-class GitHubIssueProvider : IssueProvider {
+class GitHubIssueProvider :
+    IssueProvider,
+    IssueWriter {
     /** One client per server: a user can hold a github.com account and an Enterprise one at once. */
     private val clients = ConcurrentHashMap<String, GitHubClient>()
+
+    /**
+     * Where GitHub refused a write because of the token, by account id and repository: a fine-grained
+     * token is granted access per repository. Kept until the IDE restarts; an account that is added
+     * again gets a new id, and so a new chance.
+     */
+    private val refusedWrites = ConcurrentHashMap.newKeySet<Pair<String, RepoCoordinates>>()
 
     override val identifier = PROVIDER_IDENTIFIER
     override val displayName = "GitHub"
@@ -281,6 +304,7 @@ class GitHubIssueProvider : IssueProvider {
                     ?.takeIf { granted -> PROJECT_SCOPES.none { it in granted } }
                     ?.let { listOf(PROJECT_SCOPES.first()) }
                     .orEmpty(),
+            canWriteIssues = canWriteIssues(token, viewer.scopes),
         )
     }
 
@@ -310,13 +334,14 @@ class GitHubIssueProvider : IssueProvider {
         query: IssueQuery,
     ): IssuePage {
         val repo = detect(project) ?: return IssuePage(emptyList())
-        val (client, token) = session(repo)
+        val session = session(repo)
+        val (client, token) = session
         return try {
             val page = client.fetchIssues(repo, token, query)
+            rememberWriteAccess(session)
             IssuePage(page.issues.map { it.toIssue() }, page.hasNext, page.totalCount)
         } catch (e: GitHubApiException) {
-            val hasToken = !token.isNullOrBlank()
-            throw e.asRateLimit(hasToken) ?: e.asAuthenticationFailure(hasToken) ?: e
+            throw e.asProviderFailure(hasToken = !token.isNullOrBlank())
         }
     }
 
@@ -368,12 +393,146 @@ class GitHubIssueProvider : IssueProvider {
                     .getOrDefault(emptyList()),
             // GitHub has no "issue authors" endpoint; collaborators are the closest cheap stand-in.
             authors = assignees,
-            currentUser =
-                accountFor(repo, IssueHubAccounts.getInstance().accountsFor(identifier))
-                    ?.login
-                    ?.takeIf { it.isNotBlank() },
+            currentUser = currentLogin(repo),
         )
     }
+
+    /**
+     * Without an account GitHub takes no changes at all; with one, it depends on the token's scopes,
+     * and on whether GitHub has already refused it for this repository.
+     */
+    override fun canWrite(project: Project): WriteAccess {
+        val repo = detect(project) ?: return WriteAccess.DENIED
+        val account = accountOn(repo) ?: return WriteAccess.DENIED
+        if (account.id to repo in refusedWrites) return WriteAccess.DENIED
+        return when (account.canWriteIssues) {
+            true -> WriteAccess.ALLOWED
+            false -> WriteAccess.DENIED
+            null -> WriteAccess.UNKNOWN
+        }
+    }
+
+    override val previewsMarkdown = true
+
+    override suspend fun renderMarkdown(
+        project: Project,
+        markdown: String,
+    ): String {
+        val repo = detect(project) ?: throw GitHubApiException(IssueHubBundle["write.noRepository"])
+        val (client, token) = session(repo)
+        return try {
+            client.renderMarkdown(repo, token, markdown)
+        } catch (e: GitHubApiException) {
+            throw e.asProviderFailure(hasToken = !token.isNullOrBlank())
+        }
+    }
+
+    /**
+     * `HOST/owner/name/blob/<commit>/<path>#L<a>-L<b>`. A commit, not a branch, so the link keeps
+     * pointing at these lines after the file changes.
+     */
+    override fun permalink(
+        project: Project,
+        remoteUrls: List<String>,
+        commit: String,
+        path: String,
+        lines: IntRange,
+    ): String? =
+        blobUrl(
+            remoteUrls,
+            IssueHubAccounts.getInstance().accountsFor(identifier).map { it.serverUrl },
+            commit,
+            path,
+            lines,
+        )
+
+    override suspend fun addComment(
+        project: Project,
+        issue: Issue,
+        body: String,
+    ): IssueTimelineItem.Comment =
+        write(project, issue) { repo, client, token ->
+            client.addComment(repo, token, issue.id, body).toTimelineItem() as? IssueTimelineItem.Comment
+                ?: throw WriteOutcomeUnknownException(repo.host, "GitHub's answer didn't describe the comment.")
+        }
+
+    override suspend fun setState(
+        project: Project,
+        issue: Issue,
+        change: IssueStateChange,
+    ): IssueUpdate =
+        write(project, issue) { repo, client, token ->
+            client.setState(repo, token, issue.id, change).toUpdate(issue, currentLogin(repo))
+        }
+
+    override suspend fun updateFields(
+        project: Project,
+        issue: Issue,
+        change: IssueFieldsChange,
+    ): IssueUpdate =
+        write(project, issue) { repo, client, token ->
+            client
+                .updateFields(repo, token, issue.id, change)
+                .toUpdate(issue, currentLogin(repo))
+                .let { it.copy(ignoredFields = change.ignoredIn(it.issue)) }
+        }
+
+    override suspend fun createIssue(
+        project: Project,
+        draft: IssueDraft,
+    ): IssueUpdate =
+        write(project, issue = null) { repo, client, token ->
+            val created = client.createIssue(repo, token, draft).toIssue()
+            IssueUpdate(created, ignoredFields = draft.requestedFields().ignoredIn(created))
+        }
+
+    /**
+     * Runs a change against the project's repository, with failures in the terms the UI knows.
+     *
+     * [issue] is the one being changed, or null for a new one. Its tab may have been opened before
+     * the project was pointed at another repository, where the same number is a different issue, so
+     * it has to be in the repository about to be written to.
+     */
+    private suspend fun <T> write(
+        project: Project,
+        issue: Issue?,
+        action: suspend (RepoCoordinates, GitHubClient, String) -> T,
+    ): T {
+        val repo = detect(project) ?: throw GitHubApiException(IssueHubBundle["write.noRepository"])
+        if (issue != null && !issue.isIn(repo)) throw GitHubApiException(IssueHubBundle["write.otherRepository", repo])
+        val (client, token, account) = session(repo)
+        if (account == null || token.isNullOrBlank()) {
+            throw AuthenticationRequiredException(AuthenticationRequiredException.Reason.MISSING, IssueHubBundle["write.noAccount"])
+        }
+        return try {
+            action(repo, client, token)
+        } catch (e: GitHubApiException) {
+            if (e.blamesToken) {
+                refusedWrites += account.id to repo
+                throw WriteForbiddenException(IssueHubBundle["write.forbidden", repo], permissionsPageUrl(account.serverUrl), e)
+            }
+            throw e.asProviderFailure(hasToken = true)
+        }
+    }
+
+    /**
+     * Saves what the latest answer said about the token's scopes. An account added without
+     * checking its token learns it this way, and so does one whose scopes were edited on GitHub since.
+     */
+    private fun rememberWriteAccess(session: Session) {
+        val account = session.account ?: return
+        val token = session.token ?: return
+        val canWrite = canWriteIssues(token, session.client.grantedScopes(token)) ?: return
+        if (canWrite != account.canWriteIssues) {
+            IssueHubAccounts.getInstance().update(account.copy(canWriteIssues = canWrite))
+        }
+    }
+
+    private fun accountOn(repo: RepoCoordinates): IssueHubAccount? =
+        accountFor(repo, IssueHubAccounts.getInstance().accountsFor(identifier))
+
+    /** Who reads and writes [repo], once their token has been checked. */
+    private fun currentLogin(repo: RepoCoordinates): String? = accountOn(repo)?.login?.takeIf { it.isNotBlank() }
 
     /**
      * Accepts `owner/name`, `HOST/owner/name` or a repository URL, on github.com or on an Enterprise
@@ -422,13 +581,19 @@ class GitHubIssueProvider : IssueProvider {
      * absence of an account isn't an error here. An Enterprise repository always has an account,
      * since that account is the only reason its remote was recognised.
      */
-    private fun session(repo: RepoCoordinates): Pair<GitHubClient, String?> {
+    private fun session(repo: RepoCoordinates): Session {
         val accounts = IssueHubAccounts.getInstance()
         val account =
             accountFor(repo, accounts.accountsFor(identifier))
                 ?: if (repo.host == RepoDetector.GITHUB_HOST) accounts.adoptLegacyToken(identifier, defaultServerUrl) else null
-        return client(account?.serverUrl ?: defaultServerUrl) to account?.let { accounts.token(it) }
+        return Session(client(account?.serverUrl ?: defaultServerUrl), account?.let { accounts.token(it) }, account)
     }
+
+    private data class Session(
+        val client: GitHubClient,
+        val token: String?,
+        val account: IssueHubAccount?,
+    )
 
     private fun client(serverUrl: String): GitHubClient = clients.getOrPut(serverUrl) { GitHubClient(serverUrl) }
 
@@ -436,6 +601,9 @@ class GitHubIssueProvider : IssueProvider {
         const val PROVIDER_IDENTIFIER = "github"
 
         const val DEFAULT_SERVER_URL = "https://api.github.com"
+
+        /** Where the permissions of fine-grained tokens are changed. */
+        internal fun permissionsPageUrl(serverUrl: String): String = "${webUrl(serverUrl)}/settings/personal-access-tokens"
 
         /** Either spelling lets a token read project boards; `read:project` is the one to ask for. */
         private val PROJECT_SCOPES = listOf("read:project", "project")
@@ -448,6 +616,27 @@ class GitHubIssueProvider : IssueProvider {
             repo: RepoCoordinates,
             accounts: List<IssueHubAccount>,
         ): IssueHubAccount? = accounts.firstOrNull { webHost(it.serverUrl) == repo.host }
+
+        /**
+         * The page showing [lines] of [path] at [commit] in the first of [remoteUrls] on GitHub, or on
+         * one of the Enterprise servers in [serverUrls]; null when none of them is.
+         */
+        internal fun blobUrl(
+            remoteUrls: List<String>,
+            serverUrls: List<String>,
+            commit: String,
+            path: String,
+            lines: IntRange,
+        ): String? {
+            val hosts = serverUrls.mapNotNull { webHost(it) }.toSet()
+            val repo = remoteUrls.firstNotNullOfOrNull { RepoDetector.parseGitHubUrl(it, hosts) } ?: return null
+            // The scheme and any port come from the account's server; github.com has none.
+            val site = serverUrls.map { webUrl(it) }.firstOrNull { webHost(it) == repo.host } ?: "https://${repo.host}"
+            val encodedPath =
+                path.split('/').joinToString("/") { URLEncoder.encode(it, StandardCharsets.UTF_8).replace("+", "%20") }
+            val anchor = if (lines.first == lines.last) "L${lines.first}" else "L${lines.first}-L${lines.last}"
+            return "$site/${repo.owner}/${repo.name}/blob/$commit/$encodedPath#$anchor"
+        }
 
         /** The host a remote URL would name for [serverUrl]: `github.com` for `api.github.com`. */
         internal fun webHost(serverUrl: String): String? = runCatching { URI(webUrl(serverUrl)).host?.lowercase() }.getOrNull()

@@ -4,6 +4,8 @@ import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueActor
 import com.github.vhrabar.issuehub.model.IssueDetail
 import com.github.vhrabar.issuehub.model.IssueDevelopment
+import com.github.vhrabar.issuehub.model.IssueFieldsChange
+import com.github.vhrabar.issuehub.model.IssueFilterOptions
 import com.github.vhrabar.issuehub.model.IssueLabel
 import com.github.vhrabar.issuehub.model.IssueLinkedBranch
 import com.github.vhrabar.issuehub.model.IssueLinkedPullRequest
@@ -13,6 +15,8 @@ import com.github.vhrabar.issuehub.model.IssueProjectItem
 import com.github.vhrabar.issuehub.model.IssueState
 import com.github.vhrabar.issuehub.model.PullRequestState
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.ui.components.ActionLink
+import com.intellij.util.ui.UIUtil
 import java.awt.Container
 import javax.swing.AbstractButton
 import javax.swing.JLabel
@@ -68,6 +72,50 @@ class IssueSidebarPanelTest : BasePlatformTestCase() {
 
         assertEquals(2, texts.count { it == "Loading…" })
         assertTrue(texts.contains("mia"))
+    }
+
+    private val editor =
+        object : IssueFieldEditor {
+            override fun options() = IssueFilterOptions()
+
+            override fun apply(change: IssueFieldsChange) = Unit
+        }
+
+    private fun editLinks(panel: IssueSidebarPanel) =
+        UIUtil.findComponentsOfType(panel, ActionLink::class.java).filter { it.text == "Edit" }
+
+    fun testEditLinksOnlyForTheFieldsThatCanBeChanged() {
+        val panel = IssueSidebarPanel(editor).apply { show(issue(), detail()) }
+        assertEmpty(editLinks(panel))
+
+        panel.editState = EditState.ENABLED
+
+        assertEquals(3, editLinks(panel).size)
+        assertTrue(editLinks(panel).all { it.isEnabled })
+    }
+
+    fun testEditLinksWaitWhileTheIssueLoadsOrAChangeIsOnItsWay() {
+        val panel = IssueSidebarPanel(editor).apply { show(issue(), detail()) }
+
+        panel.editState = EditState.DISABLED
+
+        assertTrue(editLinks(panel).none { it.isEnabled })
+    }
+
+    fun testAReadOnlySidebarHasNoEditLinks() {
+        val panel = IssueSidebarPanel().apply { show(issue(), detail()) }
+
+        panel.editState = EditState.ENABLED
+
+        assertEmpty(editLinks(panel))
+    }
+
+    fun testANoticeShowsAboveTheSections() {
+        val panel = IssueSidebarPanel(editor).apply { show(issue(), detail()) }
+
+        panel.showNotice("GitHub didn't change the labels.")
+
+        assertEquals("GitHub didn't change the labels.", (panel.components.first() as JLabel).text)
     }
 
     private fun issue() =

@@ -52,6 +52,9 @@ data class Issue(
 ) {
     /** The one account a single-line view has room for; an issue can carry several. */
     val assignee: IssueActor? get() = assignees.firstOrNull()
+
+    /** Whether [other] is this issue at another moment. An [id] alone repeats across repositories. */
+    fun isSameAs(other: Issue): Boolean = id == other.id && url == other.url
 }
 
 /** How far along a pull request linked to an issue is; merged is not just another closed. */

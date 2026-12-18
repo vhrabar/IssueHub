@@ -17,6 +17,8 @@ data class IssueHubAccount(
     val serverUrl: String,
     /** Empty until the token has been checked against the server. */
     val login: String = "",
+    /** Whether the token may change issues; null when the server hasn't said. */
+    val canWriteIssues: Boolean? = null,
 ) {
     @Suppress("unused")
     val isVerified: Boolean get() = login.isNotBlank()
