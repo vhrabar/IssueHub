@@ -5,8 +5,13 @@ import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueActor
 import com.github.vhrabar.issuehub.model.IssueDetail
 import com.github.vhrabar.issuehub.model.IssueDevelopment
+import com.github.vhrabar.issuehub.model.IssueFieldsChange
+import com.github.vhrabar.issuehub.model.IssueFilterOptions
 import com.github.vhrabar.issuehub.model.IssueProjectItem
 import com.intellij.ide.BrowserUtil
+import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.ui.popup.JBPopupListener
+import com.intellij.openapi.ui.popup.LightweightWindowEvent
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.ActionLink
@@ -21,7 +26,22 @@ import java.awt.Dimension
 import javax.swing.JComponent
 import javax.swing.SwingConstants
 
-internal class IssueSidebarPanel : JBPanel<IssueSidebarPanel>(VerticalLayout(JBUI.scale(SECTION_GAP))) {
+/** What the sidebar needs to edit an issue's labels, assignees and milestone. */
+internal interface IssueFieldEditor {
+    /** The values the popups offer, beside what the issue already has. */
+    fun options(): IssueFilterOptions
+
+    /** Sends [change]; the sidebar learns the outcome through [IssueSidebarPanel.show] and [IssueSidebarPanel.showNotice]. */
+    fun apply(change: IssueFieldsChange)
+}
+
+/** Whether the Edit links are shown, and whether they can be used right now. */
+internal enum class EditState { HIDDEN, DISABLED, ENABLED }
+
+internal class IssueSidebarPanel(
+    /** Null for a read-only sidebar. */
+    private val editor: IssueFieldEditor? = null,
+) : JBPanel<IssueSidebarPanel>(VerticalLayout(JBUI.scale(SECTION_GAP))) {
     /**
      * Rebuilds rather than repaints: a label keeps whatever icon it was handed, so a downloaded
      * avatar only reaches the screen if the rows are made again.
@@ -33,6 +53,16 @@ internal class IssueSidebarPanel : JBPanel<IssueSidebarPanel>(VerticalLayout(JBU
 
     /** True between asking the provider for the detail and being given it. */
     private var loading = false
+
+    var editState = EditState.HIDDEN
+        set(value) {
+            if (field == value) return
+            field = value
+            render()
+        }
+
+    /** Above the sections: why an edit didn't go through, or was only partly applied. */
+    private var notice: String? = null
 
     init {
         border = JBUI.Borders.empty(10)
@@ -64,8 +94,14 @@ internal class IssueSidebarPanel : JBPanel<IssueSidebarPanel>(VerticalLayout(JBU
         render()
     }
 
+    fun showNotice(text: String?) {
+        notice = text
+        render()
+    }
+
     private fun render() {
         removeAll()
+        notice?.let { add(JBLabel(it).apply { foreground = UIUtil.getErrorForeground() }) }
         issue?.let { issue ->
             add(assigneesSection(issue))
             add(labelsSection(issue))
@@ -80,12 +116,14 @@ internal class IssueSidebarPanel : JBPanel<IssueSidebarPanel>(VerticalLayout(JBU
     private fun assigneesSection(issue: Issue): JComponent =
         section(
             IssueHubBundle["detail.sidebar.assignees"],
+            editLink { editAssignees(it, issue) },
             issue.assignees.map(::actorRow).ifEmpty { listOf(mutedRow(IssueHubBundle["detail.sidebar.noAssignees"])) },
         )
 
     private fun labelsSection(issue: Issue): JComponent =
         section(
             IssueHubBundle["detail.sidebar.labels"],
+            editLink { editLabels(it, issue) },
             issue.labels
                 .map { label ->
                     row(label.name, IssueLabelIcon(labelTint(label.color, UIUtil.getPanelBackground())))
@@ -95,6 +133,7 @@ internal class IssueSidebarPanel : JBPanel<IssueSidebarPanel>(VerticalLayout(JBU
     private fun milestoneSection(issue: Issue): JComponent =
         section(
             IssueHubBundle["detail.sidebar.milestone"],
+            editLink { editMilestone(it, issue) },
             listOf(
                 issue.milestone
                     ?.let { row(it.title, IssueEventIcon(IssueEventIcon.Kind.MILESTONE)) }
@@ -161,22 +200,114 @@ internal class IssueSidebarPanel : JBPanel<IssueSidebarPanel>(VerticalLayout(JBU
     private fun section(
         heading: String,
         rows: List<JComponent>,
+    ): JComponent = section(heading, null, rows)
+
+    private fun section(
+        heading: String,
+        action: JComponent?,
+        rows: List<JComponent>,
     ): JComponent =
         JBPanel<JBPanel<*>>(VerticalLayout(JBUI.scale(ROW_GAP))).apply {
             isOpaque = false
-            add(
+            val title =
                 JBLabel(heading).apply {
                     font = JBFont.medium().asBold()
                     foreground = UIUtil.getContextHelpForeground()
-                    border =
-                        JBUI.Borders.compound(
-                            JBUI.Borders.customLineBottom(JBColor.border()),
-                            JBUI.Borders.emptyBottom(ROW_GAP),
-                        )
-                },
-            )
+                }
+            val underline =
+                JBUI.Borders.compound(
+                    JBUI.Borders.customLineBottom(JBColor.border()),
+                    JBUI.Borders.emptyBottom(ROW_GAP),
+                )
+            if (action == null) {
+                add(title.apply { border = underline })
+            } else {
+                add(
+                    JBPanel<JBPanel<*>>(BorderLayout()).apply {
+                        isOpaque = false
+                        border = underline
+                        add(title, BorderLayout.CENTER)
+                        add(action, BorderLayout.EAST)
+                    },
+                )
+            }
             rows.forEach { add(it) }
         }
+
+    /** The Edit link of a section, or null while the sidebar is read-only. */
+    private fun editLink(open: (JComponent) -> Unit): JComponent? {
+        if (editor == null || editState == EditState.HIDDEN) return null
+        lateinit var link: ActionLink
+        link = ActionLink(IssueHubBundle["detail.sidebar.edit"]) { open(link) }
+        link.isEnabled = editState == EditState.ENABLED
+        return link
+    }
+
+    /** Ticks are collected while the popup is open; one change goes out once it closes, if there is one. */
+    private fun editLabels(
+        link: JComponent,
+        issue: Issue,
+    ) {
+        val editor = editor ?: return
+        val picked = issue.labels.mapTo(LinkedHashSet()) { it.name }
+        val group = DefaultActionGroup()
+        labelChoices(editor.options(), issue).forEach { label ->
+            group.add(toggleAction(label.name, { label.name in picked }) { if (!picked.add(label.name)) picked.remove(label.name) })
+        }
+        showEditPopup(IssueHubBundle["detail.sidebar.labels"], group, link) { labelsChange(issue, picked) }
+    }
+
+    private fun editAssignees(
+        link: JComponent,
+        issue: Issue,
+    ) {
+        val editor = editor ?: return
+        val picked = issue.assignees.mapTo(LinkedHashSet()) { it.login }
+        val group = DefaultActionGroup()
+        assigneeChoices(editor.options(), issue).forEach { login ->
+            val ticked = { picked.any { it.equals(login, ignoreCase = true) } }
+            group.add(
+                toggleAction(login, ticked) {
+                    if (ticked()) picked.removeAll { it.equals(login, ignoreCase = true) } else picked.add(login)
+                },
+            )
+        }
+        showEditPopup(IssueHubBundle["detail.sidebar.assignees"], group, link) { assigneesChange(issue, picked) }
+    }
+
+    /** A single choice, so picking one closes the popup, and with it sends the change. */
+    private fun editMilestone(
+        link: JComponent,
+        issue: Issue,
+    ) {
+        val editor = editor ?: return
+        var picked = issue.milestone
+        val group = DefaultActionGroup()
+        group.add(toggleAction(IssueHubBundle["detail.sidebar.noMilestone"], { picked == null }, keepOpen = false) { picked = null })
+        milestoneChoices(editor.options(), issue).forEach { milestone ->
+            group.add(
+                toggleAction(milestone.title, { picked?.number == milestone.number }, keepOpen = false) { picked = milestone },
+            )
+        }
+        showEditPopup(IssueHubBundle["detail.sidebar.milestone"], group, link) { milestoneChange(issue, picked) }
+    }
+
+    private fun showEditPopup(
+        title: String,
+        group: DefaultActionGroup,
+        link: JComponent,
+        change: () -> IssueFieldsChange?,
+    ) {
+        val popup = actionPopup(title, group, link)
+        popup.addListener(
+            object : JBPopupListener {
+                override fun onClosed(event: LightweightWindowEvent) {
+                    change()?.let { editor?.apply(it) }
+                }
+            },
+        )
+        popup.showUnderneathOf(link)
+    }
 
     private fun actorRow(actor: IssueActor): JComponent =
         row(actor.login, avatarLoader.avatar(actor.avatarUrl, IssueAvatarIcon(actor.login)))

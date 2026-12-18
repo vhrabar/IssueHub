@@ -3,9 +3,14 @@ package com.github.vhrabar.issuehub.toolWindow
 import com.github.vhrabar.issuehub.IssueHubBundle
 import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueDetail
+import com.github.vhrabar.issuehub.model.IssueFieldsChange
+import com.github.vhrabar.issuehub.model.IssueFilterOptions
 import com.github.vhrabar.issuehub.model.IssueUpdate
 import com.github.vhrabar.issuehub.provider.IssueProvider
+import com.github.vhrabar.issuehub.provider.IssueWriter
 import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
+import com.github.vhrabar.issuehub.provider.WriteAccess
+import com.github.vhrabar.issuehub.provider.WriteForbiddenException
 import com.github.vhrabar.issuehub.settings.AccountsListener
 import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.Disposable
@@ -60,7 +65,17 @@ internal class IssueDetailPanel(
     private val thread = IssueThreadPanel()
 
     /** Assignees, labels, projects, milestone and linked work, down the right the way GitHub has them. */
-    private val sidebar = IssueSidebarPanel()
+    private val sidebar =
+        IssueSidebarPanel(
+            object : IssueFieldEditor {
+                override fun options() = storedOptions() ?: IssueFilterOptions()
+
+                override fun apply(change: IssueFieldsChange) = editFields(change)
+            },
+        )
+
+    /** True while a sidebar edit is on its way, so a second one can't race it. */
+    private var editing = false
 
     private val statusLabel = JBLabel(IssueHubBundle["detail.loading"])
 
@@ -141,7 +156,7 @@ internal class IssueDetailPanel(
                 object : IssueChangeListener {
                     override fun issueChanged(update: IssueUpdate) = applyChange(update)
 
-                    override fun writeAccessChanged() = commentBox.refresh()
+                    override fun writeAccessChanged() = refreshWriteControls()
                 },
             )
         ApplicationManager
@@ -152,7 +167,7 @@ internal class IssueDetailPanel(
                 AccountsListener.TOPIC,
                 AccountsListener {
                     // An account learns what its token may do while a list loads, off the EDT.
-                    ApplicationManager.getApplication().invokeLater({ commentBox.refresh() }, { project.isDisposed })
+                    ApplicationManager.getApplication().invokeLater({ refreshWriteControls() }, { project.isDisposed })
                 },
             )
         refresh()
@@ -228,19 +243,25 @@ internal class IssueDetailPanel(
         statusLabel.text = IssueHubBundle["detail.loading"]
         cardLayout.show(center, STATUS_CARD)
         sidebar.showLoading(issue)
+        refreshWriteControls()
 
         ApplicationManager.getApplication().executeOnPooledThread {
             val result = runCatching { runBlocking { provider.fetchIssueDetail(project, issue) } }
+            // The sidebar's popups offer these; the tool window may not have listed them for this repository yet.
+            if (provider is IssueWriter && storedOptions() == null) {
+                runCatching { runBlocking { provider.fetchFilterOptions(project) } }
+                    .onSuccess { IssueOptionsStore.getInstance(project).store(provider.sourceLabel(project), it) }
+            }
             ApplicationManager.getApplication().invokeLater {
                 if (id != requestId) return@invokeLater
                 loading = false
                 // The repository may have been named, or an account added, since the tab opened.
-                commentBox.refresh()
+                refreshWriteControls()
                 result
                     .onSuccess { detail ->
                         detail?.issue?.let { issue = it }
                         renderHeader()
-                        commentBox.refresh()
+                        refreshWriteControls()
                         showBody(detail)
                     }.onFailure {
                         val text = describeFailure(it, provider.displayName)
@@ -279,7 +300,7 @@ internal class IssueDetailPanel(
         if (!issue.isSameAs(update.issue)) return
         issue = update.issue
         renderHeader()
-        commentBox.refresh()
+        refreshWriteControls()
         when {
             // The answer on its way may predate the change, so ask again.
             loading -> {
@@ -295,6 +316,54 @@ internal class IssueDetailPanel(
             else -> {
                 sidebar.show(issue, null)
             }
+        }
+    }
+
+    private fun storedOptions(): IssueFilterOptions? {
+        val provider = IssueProvider.firstApplicable(project) ?: return null
+        return IssueOptionsStore.getInstance(project).options(provider.sourceLabel(project))
+    }
+
+    /** The comment box and the sidebar's Edit links, after what the account may do or the issue changed. */
+    private fun refreshWriteControls() {
+        commentBox.refresh()
+        val writer = IssueProvider.firstApplicable(project) as? IssueWriter
+        sidebar.editState =
+            when {
+                writer == null || writer.canWrite(project) == WriteAccess.DENIED -> EditState.HIDDEN
+                loading || editing -> EditState.DISABLED
+                else -> EditState.ENABLED
+            }
+    }
+
+    /**
+     * Sends one sidebar edit. The sidebar keeps showing the old values until the tracker answers, so
+     * a failure leaves it as it was, with the reason above the sections.
+     */
+    private fun editFields(change: IssueFieldsChange) {
+        val provider = IssueProvider.firstApplicable(project)
+        val writer = provider as? IssueWriter ?: return
+        if (editing) return
+        val target = issue
+        editing = true
+        sidebar.showNotice(null)
+        refreshWriteControls()
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val result = runCatching { runBlocking { writer.updateFields(project, target, change) } }
+            ApplicationManager.getApplication().invokeLater({
+                editing = false
+                result
+                    .onSuccess { update ->
+                        project.messageBus.syncPublisher(IssueChangeListener.TOPIC).issueChanged(update)
+                        sidebar.showNotice(ignoredFieldsText(update.ignoredFields))
+                    }.onFailure {
+                        sidebar.showNotice(describeFailure(it, provider.displayName))
+                        if (it is WriteForbiddenException) {
+                            project.messageBus.syncPublisher(IssueChangeListener.TOPIC).writeAccessChanged()
+                        }
+                    }
+                refreshWriteControls()
+            }, { project.isDisposed })
         }
     }
 
