@@ -2,6 +2,9 @@ package com.github.vhrabar.issuehub.toolWindow
 
 import com.github.vhrabar.issuehub.IssueHubBundle
 import com.github.vhrabar.issuehub.model.Issue
+import com.github.vhrabar.issuehub.model.IssueCloseReason
+import com.github.vhrabar.issuehub.model.IssueState
+import com.github.vhrabar.issuehub.model.IssueStateChange
 import com.github.vhrabar.issuehub.model.IssueUpdate
 import com.github.vhrabar.issuehub.provider.IssueProvider
 import com.github.vhrabar.issuehub.provider.IssueWriter
@@ -17,6 +20,7 @@ import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBOptionButton
 import com.intellij.ui.components.JBPanel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTabbedPane
@@ -31,20 +35,22 @@ import java.awt.Toolkit
 import java.awt.event.ActionEvent
 import java.awt.event.KeyEvent
 import javax.swing.AbstractAction
+import javax.swing.Action
 import javax.swing.JButton
 import javax.swing.KeyStroke
 import javax.swing.event.DocumentEvent
 
 /**
  * A comment box under the thread. Ctrl+Enter, or Cmd+Enter on macOS, posts it. A Preview tab shows
- * the comment as the tracker will render it, when the tracker can say.
+ * the comment as the tracker will render it, when the tracker can say. Beside the comment button,
+ * another one closes the issue, as completed or as not planned, or reopens it.
  *
  * The text goes to [IssueDrafts] as it is typed and only leaves it once the tracker has the comment,
  * so a failed post keeps it, even when the tab is closed meanwhile. The posted comment reaches the
  * thread through [IssueChangeListener], like any other change made from the IDE.
  *
- * Hidden when the provider can't write, or the account may not. Whoever shows it calls
- * [refreshAccess] when either may have changed.
+ * Hidden when the provider can't write, or the account may not. Whoever shows it calls [refresh]
+ * when either may have changed, and when the issue did.
  */
 @Suppress("UnstableApiUsage")
 internal class IssueCommentBox(
@@ -84,6 +90,11 @@ internal class IssueCommentBox(
         private set
 
     private val submitButton = JButton(IssueHubBundle["comment.submit"])
+
+    private val closeAsCompleted = stateAction("state.close.completed", IssueStateChange.Close(IssueCloseReason.COMPLETED))
+    private val closeAsNotPlanned = stateAction("state.close.notPlanned", IssueStateChange.Close(IssueCloseReason.NOT_PLANNED))
+    private val reopen = stateAction("state.reopen", IssueStateChange.Reopen)
+    private val stateButton = JBOptionButton(closeAsCompleted, arrayOf(closeAsNotPlanned))
 
     private val errorLabel = JBLabel().apply { foreground = UIUtil.getErrorForeground() }
 
@@ -125,8 +136,14 @@ internal class IssueCommentBox(
             },
         )
         showError(null)
-        updateControls()
-        refreshAccess()
+        refresh()
+    }
+
+    private fun stateAction(
+        key: String,
+        change: IssueStateChange,
+    ) = object : AbstractAction(IssueHubBundle[key]) {
+        override fun actionPerformed(event: ActionEvent) = changeState(change)
     }
 
     private fun footer() =
@@ -140,11 +157,23 @@ internal class IssueCommentBox(
                 },
                 BorderLayout.CENTER,
             )
-            add(submitButton, BorderLayout.EAST)
+            add(
+                JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.RIGHT, JBUI.scale(GAP), 0)).apply {
+                    isOpaque = false
+                    add(stateButton)
+                    add(submitButton)
+                },
+                BorderLayout.EAST,
+            )
         }
 
-    /** Shows or hides the box after what the account may do has changed. */
-    fun refreshAccess() {
+    /** Catches up with the issue, and with what the account may do. */
+    fun refresh() {
+        refreshAccess()
+        updateControls()
+    }
+
+    private fun refreshAccess() {
         val writer = writer
         isVisible = writer != null && (refused || writer.canWrite(project) != WriteAccess.DENIED)
         val previews = writer?.previewsMarkdown == true
@@ -204,41 +233,70 @@ internal class IssueCommentBox(
     @get:VisibleForTesting
     internal val offersTokenPage: Boolean get() = tokenLink.isVisible
 
+    /** What the state button does now, then what its menu offers; null when it isn't shown. */
+    @get:VisibleForTesting
+    internal val stateChoices: List<String>?
+        get() =
+            if (!stateButton.isVisible) {
+                null
+            } else {
+                (listOfNotNull(stateButton.action) + stateButton.options.orEmpty()).map { it.getValue(Action.NAME) as String }
+            }
+
     @VisibleForTesting
     internal fun submit() {
-        val writer = writer ?: return
         val text = editor.text
-        if (isSending || text.isBlank()) return
+        if (text.isBlank()) return
+        send({ writer, target -> writer.addComment(project, target, text) }) { comment ->
+            drafts.posted(issueUrl, text)
+            if (editor.text == text) editor.text = ""
+            showTab(previewing = false)
+            val now = issue()
+            publish(IssueUpdate(now.copy(commentCount = now.commentCount + 1), listOf(comment)))
+        }
+    }
+
+    @VisibleForTesting
+    internal fun changeState(change: IssueStateChange) = send({ writer, target -> writer.setState(project, target, change) }, ::publish)
+
+    /**
+     * Runs one write against the issue as it is now. Only one is ever on its way: everything that
+     * could start another is disabled until it is answered.
+     */
+    private fun <T> send(
+        write: suspend (IssueWriter, Issue) -> T,
+        onSuccess: (T) -> Unit,
+    ) {
+        val writer = writer ?: return
+        if (isSending) return
         val target = issue()
         isSending = true
         showError(null)
         updateControls()
 
         ApplicationManager.getApplication().executeOnPooledThread {
-            val result = runCatching { runBlocking { writer.addComment(project, target, text) } }
+            val result = runCatching { runBlocking { write(writer, target) } }
             ApplicationManager.getApplication().invokeLater {
                 isSending = false
-                result
-                    .onSuccess { comment ->
-                        drafts.posted(issueUrl, text)
-                        if (editor.text == text) editor.text = ""
-                        showTab(previewing = false)
-                        if (!project.isDisposed) {
-                            val now = issue()
-                            project.messageBus
-                                .syncPublisher(IssueChangeListener.TOPIC)
-                                .issueChanged(IssueUpdate(now.copy(commentCount = now.commentCount + 1), listOf(comment)))
-                        }
-                    }.onFailure { failure ->
-                        val forbidden = failure as? WriteForbiddenException
-                        showError(describeFailure(failure, (writer as? IssueProvider)?.displayName.orEmpty()), forbidden?.tokenPageUrl)
-                        if (forbidden != null && !project.isDisposed) {
-                            refused = true
-                            project.messageBus.syncPublisher(IssueChangeListener.TOPIC).writeAccessChanged()
-                        }
-                    }
+                result.onSuccess(onSuccess).onFailure { showFailure(writer, it) }
                 updateControls()
             }
+        }
+    }
+
+    private fun publish(update: IssueUpdate) {
+        if (!project.isDisposed) project.messageBus.syncPublisher(IssueChangeListener.TOPIC).issueChanged(update)
+    }
+
+    private fun showFailure(
+        writer: IssueWriter,
+        failure: Throwable,
+    ) {
+        val forbidden = failure as? WriteForbiddenException
+        showError(describeFailure(failure, (writer as? IssueProvider)?.displayName.orEmpty()), forbidden?.tokenPageUrl)
+        if (forbidden != null && !project.isDisposed) {
+            refused = true
+            project.messageBus.syncPublisher(IssueChangeListener.TOPIC).writeAccessChanged()
         }
     }
 
@@ -254,11 +312,22 @@ internal class IssueCommentBox(
         repaint()
     }
 
-    /** Nothing can be changed or sent while a post is on its way, so it can't go out twice. */
+    /** Nothing can be changed or sent while a write is on its way, so it can't go out twice. */
     private fun updateControls() {
         editor.isEnabled = !isSending
         submitButton.isEnabled = !isSending && editor.text.isNotBlank()
         submitButton.text = IssueHubBundle[if (isSending) "comment.sending" else "comment.submit"]
+
+        // GitHub only knows open and closed; any other state gets no button rather than a wrong one.
+        val state = issue().state
+        stateButton.isVisible = state != IssueState.OTHER
+        val closed = state == IssueState.CLOSED
+        val main = if (closed) reopen else closeAsCompleted
+        if (stateButton.action !== main) {
+            stateButton.action = main
+            stateButton.options = if (closed) null else arrayOf(closeAsNotPlanned)
+        }
+        listOf(closeAsCompleted, closeAsNotPlanned, reopen).forEach { it.isEnabled = !isSending }
     }
 
     private companion object {

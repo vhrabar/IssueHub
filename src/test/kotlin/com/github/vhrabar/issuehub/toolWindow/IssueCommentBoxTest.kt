@@ -2,6 +2,7 @@ package com.github.vhrabar.issuehub.toolWindow
 
 import com.github.vhrabar.issuehub.model.Issue
 import com.github.vhrabar.issuehub.model.IssueActor
+import com.github.vhrabar.issuehub.model.IssueCloseReason
 import com.github.vhrabar.issuehub.model.IssueDraft
 import com.github.vhrabar.issuehub.model.IssueFieldsChange
 import com.github.vhrabar.issuehub.model.IssuePage
@@ -82,11 +83,21 @@ class IssueCommentBoxTest : BasePlatformTestCase() {
             return answer.getOrThrow()
         }
 
+        val stateChanges = CopyOnWriteArrayList<IssueStateChange>()
+
+        @Volatile
+        var stateFailure: Throwable? = null
+
         override suspend fun setState(
             project: Project,
             issue: Issue,
             change: IssueStateChange,
-        ) = error("not used")
+        ): IssueUpdate {
+            stateChanges += change
+            stateFailure?.let { throw it }
+            val closed = change is IssueStateChange.Close
+            return IssueUpdate(issue.copy(state = if (closed) IssueState.CLOSED else IssueState.OPEN))
+        }
 
         override suspend fun updateFields(
             project: Project,
@@ -146,6 +157,52 @@ class IssueCommentBoxTest : BasePlatformTestCase() {
 
         assertTrue(box.previewHtml, box.previewHtml.contains("Offline."))
         assertEquals("**Hi**", box.editor.text)
+    }
+
+    private fun IssueCommentBox.waitForWrite() = PlatformTestUtil.waitWithEventsDispatching("the write didn't finish", { !isSending }, 10)
+
+    fun testAnOpenIssueCanBeClosedEitherWay() {
+        assertEquals(listOf("Close as completed", "Close as not planned"), box().stateChoices)
+    }
+
+    fun testClosingSendsTheReasonAndTellsEveryView() {
+        val box = box()
+
+        box.changeState(IssueStateChange.Close(IssueCloseReason.NOT_PLANNED))
+        box.waitForWrite()
+
+        assertEquals(listOf(IssueStateChange.Close(IssueCloseReason.NOT_PLANNED)), writer.stateChanges)
+        assertEquals(IssueState.CLOSED, updates.single().issue.state)
+    }
+
+    /** The tab tells the box when its issue changes; from then on it offers the opposite. */
+    fun testAClosedIssueOffersOnlyReopen() {
+        var current = issue
+        val box = IssueCommentBox(project, { current }, { writer }).also { Disposer.register(testRootDisposable, it) }
+
+        current = issue.copy(state = IssueState.CLOSED)
+        box.refresh()
+        assertEquals(listOf("Reopen"), box.stateChoices)
+
+        box.changeState(IssueStateChange.Reopen)
+        box.waitForWrite()
+        assertEquals(listOf(IssueStateChange.Reopen), writer.stateChanges)
+    }
+
+    fun testAFailedCloseSaysWhyAndChangesNothing() {
+        writer.stateFailure = IllegalStateException("Repository is archived.")
+        val box = box()
+
+        box.changeState(IssueStateChange.Close(IssueCloseReason.COMPLETED))
+        box.waitForWrite()
+
+        assertEquals("Repository is archived.", box.errorText)
+        assertEmpty(updates)
+        assertEquals(listOf("Close as completed", "Close as not planned"), box.stateChoices)
+    }
+
+    fun testNoStateButtonForAStateTheTrackerCantSet() {
+        assertNull(box(issue.copy(state = IssueState.OTHER)).stateChoices)
     }
 
     fun testNoPreviewWhenTheTrackerCantRender() {
@@ -208,7 +265,7 @@ class IssueCommentBoxTest : BasePlatformTestCase() {
             object : IssueChangeListener {
                 override fun issueChanged(update: IssueUpdate) = Unit
 
-                override fun writeAccessChanged() = other.refreshAccess()
+                override fun writeAccessChanged() = other.refresh()
             },
         )
         writer.answer = Result.failure(WriteForbiddenException("Needs Issues: Read and write.", "https://github.com/settings/x"))
@@ -221,7 +278,7 @@ class IssueCommentBoxTest : BasePlatformTestCase() {
         assertEquals("Hi", box.editor.text)
         assertFalse(other.isVisible)
         // The box that was refused stays, so the reason and the text are still on screen.
-        box.refreshAccess()
+        box.refresh()
         assertTrue(box.isVisible)
     }
 
@@ -237,7 +294,7 @@ class IssueCommentBoxTest : BasePlatformTestCase() {
         val box = box()
 
         writer.access = WriteAccess.UNKNOWN
-        box.refreshAccess()
+        box.refresh()
 
         assertTrue(box.isVisible)
     }

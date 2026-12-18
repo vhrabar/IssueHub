@@ -141,7 +141,7 @@ internal class IssueDetailPanel(
                 object : IssueChangeListener {
                     override fun issueChanged(update: IssueUpdate) = applyChange(update)
 
-                    override fun writeAccessChanged() = commentBox.refreshAccess()
+                    override fun writeAccessChanged() = commentBox.refresh()
                 },
             )
         ApplicationManager
@@ -152,7 +152,7 @@ internal class IssueDetailPanel(
                 AccountsListener.TOPIC,
                 AccountsListener {
                     // An account learns what its token may do while a list loads, off the EDT.
-                    ApplicationManager.getApplication().invokeLater({ commentBox.refreshAccess() }, { project.isDisposed })
+                    ApplicationManager.getApplication().invokeLater({ commentBox.refresh() }, { project.isDisposed })
                 },
             )
         refresh()
@@ -235,11 +235,12 @@ internal class IssueDetailPanel(
                 if (id != requestId) return@invokeLater
                 loading = false
                 // The repository may have been named, or an account added, since the tab opened.
-                commentBox.refreshAccess()
+                commentBox.refresh()
                 result
                     .onSuccess { detail ->
                         detail?.issue?.let { issue = it }
                         renderHeader()
+                        commentBox.refresh()
                         showBody(detail)
                     }.onFailure {
                         val text = describeFailure(it, provider.displayName)
@@ -278,6 +279,7 @@ internal class IssueDetailPanel(
         if (!issue.isSameAs(update.issue)) return
         issue = update.issue
         renderHeader()
+        commentBox.refresh()
         when {
             // The answer on its way may predate the change, so ask again.
             loading -> {
