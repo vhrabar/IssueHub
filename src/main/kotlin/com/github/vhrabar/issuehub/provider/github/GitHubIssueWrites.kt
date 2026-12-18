@@ -79,6 +79,8 @@ private fun changesBetween(
 ): List<IssueTimelineItem> {
     val at = after.updatedAt
     return buildList {
+        if (before.title != after.title) add(IssueTimelineItem.Renamed(actor, at, before.title, after.title))
+
         (after.labels - before.labels.toSet()).forEach { add(IssueTimelineItem.LabelChange(actor, at, it, added = true)) }
         (before.labels - after.labels.toSet()).forEach { add(IssueTimelineItem.LabelChange(actor, at, it, added = false)) }
 

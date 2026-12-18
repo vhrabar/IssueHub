@@ -22,7 +22,7 @@ sealed interface MilestoneChange {
 }
 
 /**
- * New values for the fields an issue is triaged by.
+ * New values for an issue's title and the fields it is triaged by.
  *
  * Null leaves a field alone. [labels] and [assignees] are the whole set the issue should end up
  * with, so an empty one clears the field.
@@ -31,6 +31,7 @@ data class IssueFieldsChange(
     val labels: Set<String>? = null,
     val assignees: Set<String>? = null,
     val milestone: MilestoneChange? = null,
+    val title: String? = null,
 )
 
 /** An issue that hasn't been filed yet. [body] is Markdown source, [assignees] are logins. */

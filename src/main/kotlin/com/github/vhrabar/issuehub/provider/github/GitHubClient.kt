@@ -461,6 +461,7 @@ internal class GitHubClient(
             token,
             number,
             buildJsonObject {
+                change.title?.let { put("title", it) }
                 change.labels?.let { put("labels", it.toJsonArray()) }
                 change.assignees?.let { put("assignees", it.toJsonArray()) }
                 when (val milestone = change.milestone) {

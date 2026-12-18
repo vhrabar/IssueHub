@@ -61,6 +61,9 @@ internal class IssueDetailPanel(
         }
     private val byline = JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
 
+    /** The title, which turns into a text field to rename the issue. */
+    private val titleEditor = IssueTitleEditor(title) { rename(it) }
+
     /** Description and history, as one card per run of activity by the same account. */
     private val thread = IssueThreadPanel()
 
@@ -181,7 +184,7 @@ internal class IssueDetailPanel(
             add(
                 JBPanel<JBPanel<*>>(BorderLayout()).apply {
                     isOpaque = false
-                    add(title, BorderLayout.CENTER)
+                    add(titleEditor, BorderLayout.CENTER)
                     add(actions(), BorderLayout.EAST)
                 },
                 BorderLayout.NORTH,
@@ -330,12 +333,14 @@ internal class IssueDetailPanel(
     private fun refreshWriteControls() {
         commentBox.refresh()
         val writer = IssueProvider.firstApplicable(project) as? IssueWriter
-        sidebar.editState =
+        val state =
             when {
                 writer == null || writer.canWrite(project) == WriteAccess.DENIED -> EditState.HIDDEN
                 loading || editing -> EditState.DISABLED
                 else -> EditState.ENABLED
             }
+        sidebar.editState = state
+        titleEditor.editState = state
     }
 
     /**
@@ -343,12 +348,30 @@ internal class IssueDetailPanel(
      * a failure leaves it as it was, with the reason above the sections.
      */
     private fun editFields(change: IssueFieldsChange) {
+        sidebar.showNotice(null)
+        sendChange(change, onSuccess = {}, onFailure = sidebar::showNotice)
+    }
+
+    /** Sends a new title; the title editor keeps what was typed until the tracker answers. */
+    private fun rename(title: String) {
+        val sent = sendChange(IssueFieldsChange(title = title), onSuccess = titleEditor::saved, onFailure = titleEditor::failed)
+        if (!sent) titleEditor.failed(IssueHubBundle["detail.title.busy"])
+    }
+
+    /**
+     * Sends [change], one at a time, and tells every view about the result. False when nothing was
+     * sent, because another change is on its way or the provider can't write.
+     */
+    private fun sendChange(
+        change: IssueFieldsChange,
+        onSuccess: () -> Unit,
+        onFailure: (String) -> Unit,
+    ): Boolean {
         val provider = IssueProvider.firstApplicable(project)
-        val writer = provider as? IssueWriter ?: return
-        if (editing) return
+        val writer = provider as? IssueWriter ?: return false
+        if (editing) return false
         val target = issue
         editing = true
-        sidebar.showNotice(null)
         refreshWriteControls()
         ApplicationManager.getApplication().executeOnPooledThread {
             val result = runCatching { runBlocking { writer.updateFields(project, target, change) } }
@@ -356,9 +379,10 @@ internal class IssueDetailPanel(
                 editing = false
                 result
                     .onSuccess { update ->
+                        onSuccess()
                         project.messageBus.syncPublisher(IssueChangeListener.TOPIC).issueChanged(update)
                     }.onFailure {
-                        sidebar.showNotice(describeFailure(it, provider.displayName))
+                        onFailure(describeFailure(it, provider.displayName))
                         if (it is WriteForbiddenException) {
                             project.messageBus.syncPublisher(IssueChangeListener.TOPIC).writeAccessChanged()
                         }
@@ -366,6 +390,7 @@ internal class IssueDetailPanel(
                 refreshWriteControls()
             }, { project.isDisposed })
         }
+        return true
     }
 
     /** Redraws the thread without sending the reader back to another part of it. */

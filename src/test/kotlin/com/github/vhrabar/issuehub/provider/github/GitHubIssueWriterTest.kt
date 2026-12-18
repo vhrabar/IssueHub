@@ -100,11 +100,12 @@ class GitHubIssueWriterTest : BasePlatformTestCase() {
 
     private fun issueJson(
         state: String = "open",
+        title: String = "T",
         extra: String = "",
         labels: String = """[{"name":"bug"}]""",
         assignees: String = """[{"login":"hubot"}]""",
         milestone: String = """{"number":1,"title":"v1"}""",
-    ) = """{"number":7,"title":"T","state":"$state",$extra"labels":$labels,"assignees":$assignees,"milestone":$milestone,
+    ) = """{"number":7,"title":"$title","state":"$state",$extra"labels":$labels,"assignees":$assignees,"milestone":$milestone,
         "user":{"login":"mona","avatar_url":"https://a/mona"},"html_url":"http://127.0.0.1/octocat/hello-world/issues/7",
         "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-02-02T00:00:00Z"}"""
 
@@ -236,6 +237,20 @@ class GitHubIssueWriterTest : BasePlatformTestCase() {
                     else -> it.toString()
                 }
             },
+        )
+    }
+
+    fun testARenameBecomesAHistoryEntryAndIsNeverReportedIgnored() {
+        signIn()
+        answer = issueJson(title = "Better")
+
+        val update = runBlocking { writer.updateFields(project, issue, IssueFieldsChange(title = "Better")) }
+
+        assertEquals("Better", update.issue.title)
+        assertEmpty(update.ignoredFields)
+        assertEquals(
+            listOf(IssueTimelineItem.Renamed(IssueActor("mona", "https://a/mona"), "2026-02-02T00:00:00Z", "T", "Better")),
+            update.events,
         )
     }
 

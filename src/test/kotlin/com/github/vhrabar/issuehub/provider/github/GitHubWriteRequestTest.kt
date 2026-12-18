@@ -176,6 +176,13 @@ class GitHubWriteRequestTest {
     }
 
     @Test
+    fun `a new title is sent on its own`() {
+        updateFields(IssueFieldsChange(title = "Crash on start"))
+
+        assertSent("PATCH", "/issues/7", """{"title":"Crash on start"}""")
+    }
+
+    @Test
     fun `a milestone is set by number`() {
         updateFields(IssueFieldsChange(milestone = MilestoneChange.Set(IssueMilestone(3, "v3"))))
 
