@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### Added
 
 - Comment on an issue from its tab, in a box under the thread. "Comment" or Ctrl+Enter (Cmd+Enter on macOS) posts it, and it shows up in the thread straight away. If posting fails, the text stays in the box with the reason next to it, and an unsent comment is still there after closing and reopening the tab. Drafts are kept in memory only, so they don't survive restarting the IDE. The box doesn't show for a read-only account.
@@ -13,7 +15,6 @@
 - "New Issue…" in the tool window files an issue with a title, a Markdown description with the same preview as comments, and labels, assignees and a milestone. The dialog stays open until GitHub answers, so a failure keeps everything typed. The new issue opens in a tab, and joins the list when it matches the filters.
 - "Create Issue from Selection…" in the editor's context menu starts a new issue with a link to the selected lines at the current commit, and the code itself. The link uses the file's own git remote, so code in a fork links to the fork. The dialog warns when the file has uncommitted changes, or when the commit isn't pushed yet. It needs the IDE's Git plugin, which is enabled by default.
 - "Edit" next to an issue's title in its tab renames it. Enter saves and Escape cancels. The tab, the issue list and the thread, which gains a "changed the title" entry, follow straight away. If GitHub refuses, the new title stays in the field with the reason under it.
-
 - The accounts page shows whether each account is "Read-only" or "Read & write". GitHub doesn't say for fine-grained tokens, so those show "Write access is checked on first write".
 
 ### Fixed
@@ -159,7 +160,8 @@
 
 - Verified against IntelliJ Platform 2025.2 through 2026.2
 
-[Unreleased]: https://github.com/vhrabar/IssueHub/compare/0.3.0...HEAD
+[Unreleased]: https://github.com/vhrabar/IssueHub/compare/0.4.0...HEAD
+[0.4.0]: https://github.com/vhrabar/IssueHub/compare/0.3.0...0.4.0
 [0.3.0]: https://github.com/vhrabar/IssueHub/compare/0.2.1...0.3.0
 [0.2.1]: https://github.com/vhrabar/IssueHub/compare/0.2.0...0.2.1
 [0.2.0]: https://github.com/vhrabar/IssueHub/compare/0.1.1...0.2.0
