@@ -10,6 +10,9 @@
     <!-- Only to borrow accounts the user has already signed in with; IssueHub works without it. -->
     <depends optional="true" config-file="issuehub-withGitHubPlugin.xml">org.jetbrains.plugins.github</depends>
 
+    <!-- Only for creating an issue from the selected code, which needs the file's commit and remotes. -->
+    <depends optional="true" config-file="issuehub-withGit.xml">Git4Idea</depends>
+
     <resource-bundle>messages.IssueHubBundle</resource-bundle>
 
     <extensionPoints>

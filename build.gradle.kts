@@ -24,6 +24,9 @@ dependencies {
 
         // optional dep for reusing GH token
         bundledPlugin("org.jetbrains.plugins.github")
+
+        // optional dep for creating an issue from the selected code
+        bundledPlugin("Git4Idea")
     }
 }
 
