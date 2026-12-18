@@ -9,10 +9,8 @@ import com.github.vhrabar.issuehub.model.IssueQuery
 import com.github.vhrabar.issuehub.model.optionsFrom
 import com.github.vhrabar.issuehub.provider.AuthenticationRequiredException
 import com.github.vhrabar.issuehub.provider.IssueProvider
-import com.github.vhrabar.issuehub.provider.IssueWriter
 import com.github.vhrabar.issuehub.provider.NetworkUnavailableException
 import com.github.vhrabar.issuehub.provider.RateLimitedException
-import com.github.vhrabar.issuehub.provider.WriteAccess
 import com.github.vhrabar.issuehub.settings.IssueHubConfigurable
 import com.github.vhrabar.issuehub.settings.IssueHubRepositoryConfigurable
 import com.github.vhrabar.issuehub.settings.IssueHubSettings
