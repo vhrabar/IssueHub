@@ -17,6 +17,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.keymap.KeymapUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.ActionLink
@@ -29,8 +30,8 @@ import kotlinx.coroutines.runBlocking
 import org.jetbrains.annotations.VisibleForTesting
 import java.awt.BorderLayout
 import java.awt.FlowLayout
-import java.awt.Toolkit
 import java.awt.event.ActionEvent
+import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import javax.swing.AbstractAction
 import javax.swing.Action
@@ -105,7 +106,12 @@ internal class IssueCommentBox(
         add(markdown, BorderLayout.CENTER)
         add(footer(), BorderLayout.SOUTH)
 
-        val shortcut = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, Toolkit.getDefaultToolkit().menuShortcutKeyMaskEx)
+        val shortcut =
+            KeyStroke.getKeyStroke(
+                KeyEvent.VK_ENTER,
+                // Not the toolkit's menu key: it can't be asked for without a display.
+                if (SystemInfo.isMac) InputEvent.META_DOWN_MASK else InputEvent.CTRL_DOWN_MASK,
+            )
         editor.inputMap.put(shortcut, SUBMIT_ACTION)
         editor.actionMap.put(
             SUBMIT_ACTION,
