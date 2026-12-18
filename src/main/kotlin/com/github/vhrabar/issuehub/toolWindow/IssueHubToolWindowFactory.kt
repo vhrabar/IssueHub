@@ -165,8 +165,10 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                 showSource(IssueProvider.firstApplicable(project))
             }
 
-        /** Values the provider enumerated, and values merely seen on issues we've already loaded. */
-        private var providerOptions = IssueFilterOptions()
+        /** Values the provider enumerated, kept where issue tabs can read them too. */
+        private val providerOptions = IssueOptionsStore.getInstance(project)
+
+        /** Values merely seen on issues we've already loaded. */
         private var discoveredOptions = IssueFilterOptions()
 
         /** Guards against a slow response for an abandoned query overwriting a newer one. */
@@ -425,14 +427,14 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                 ApplicationManager.getApplication().invokeLater {
                     if (id != requestId) return@invokeLater
                     refreshing = false
-                    options?.let { providerOptions = it }
+                    options?.let { providerOptions.store(source, it) }
                     result
                         .onSuccess { page ->
                             rateLimitedUntil = null
                             shownSource = source
                             val issues = page.issues
                             discoveredOptions = discoveredOptions.mergedWith(optionsFrom(issues))
-                            filterBar.setOptions(providerOptions.mergedWith(discoveredOptions))
+                            filterBar.setOptions(shownOptions())
                             showIssues(issues, query)
                             rememberPage(query, page)
                         }.onFailure { error ->
@@ -447,6 +449,9 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                 }
             }
         }
+
+        private fun shownOptions(): IssueFilterOptions =
+            (providerOptions.options(shownSource) ?: IssueFilterOptions()).mergedWith(discoveredOptions)
 
         private fun rememberPage(
             query: IssueQuery,
@@ -488,7 +493,7 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
                             val shown = (0 until listModel.size()).mapTo(HashSet()) { listModel[it].id }
                             next.issues.filter { it.id !in shown }.forEach(listModel::addElement)
                             discoveredOptions = discoveredOptions.mergedWith(optionsFrom(next.issues))
-                            filterBar.setOptions(providerOptions.mergedWith(discoveredOptions))
+                            filterBar.setOptions(shownOptions())
                             rememberPage(query.copy(page = page), next)
                         }.onFailure {
                             // The rows already loaded stay; only the footer says what went wrong.

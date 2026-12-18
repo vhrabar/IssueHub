@@ -8,16 +8,9 @@ import com.github.vhrabar.issuehub.model.IssueSortDirection
 import com.github.vhrabar.issuehub.model.IssueSortField
 import com.github.vhrabar.issuehub.model.IssueStateFilter
 import com.github.vhrabar.issuehub.model.MilestoneFilter
-import com.intellij.ide.DataManager
 import com.intellij.openapi.Disposable
-import com.intellij.openapi.actionSystem.ActionGroup
-import com.intellij.openapi.actionSystem.ActionUpdateThread
-import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
-import com.intellij.openapi.actionSystem.KeepPopupOnPerform
-import com.intellij.openapi.project.DumbAwareToggleAction
 import com.intellij.openapi.ui.popup.JBPopup
-import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.SearchTextField
 import com.intellij.ui.components.ActionLink
@@ -192,13 +185,13 @@ internal class IssueFilterBar(
         dropDownLink(IssueHubBundle["filter.label"], { labelsText() }) { host ->
             val group = DefaultActionGroup()
             group.add(
-                toggle(IssueHubBundle["filter.any"], { query.labels.isEmpty() }) {
+                toggleAction(IssueHubBundle["filter.any"], { query.labels.isEmpty() }) {
                     updateQuery { it.copy(labels = emptySet()) }
                 },
             )
             options.labels.forEach { label ->
                 group.add(
-                    toggle(label.name, { label.name in query.labels }) {
+                    toggleAction(label.name, { label.name in query.labels }) {
                         updateQuery {
                             val labels = if (label.name in it.labels) it.labels - label.name else it.labels + label.name
                             it.copy(labels = labels)
@@ -206,7 +199,7 @@ internal class IssueFilterBar(
                     },
                 )
             }
-            popup(IssueHubBundle["filter.label"], group, host)
+            actionPopup(IssueHubBundle["filter.label"], group, host)
         }
 
     private fun sortLink(): DropDownLink<String> =
@@ -214,7 +207,7 @@ internal class IssueFilterBar(
             val group = DefaultActionGroup()
             IssueSortField.entries.forEach { field ->
                 group.add(
-                    toggle(sortFieldText(field), { query.sortField == field }, keepOpen = false) {
+                    toggleAction(sortFieldText(field), { query.sortField == field }, keepOpen = false) {
                         updateQuery { it.copy(sortField = field) }
                     },
                 )
@@ -222,12 +215,12 @@ internal class IssueFilterBar(
             group.addSeparator()
             IssueSortDirection.entries.forEach { direction ->
                 group.add(
-                    toggle(sortDirectionText(direction), { query.sortDirection == direction }, keepOpen = false) {
+                    toggleAction(sortDirectionText(direction), { query.sortDirection == direction }, keepOpen = false) {
                         updateQuery { it.copy(sortDirection = direction) }
                     },
                 )
             }
-            popup(IssueHubBundle["filter.sort"], group, host)
+            actionPopup(IssueHubBundle["filter.sort"], group, host)
         }
 
     /** A single-select dropdown over [choices], with an "Any" entry that clears the dimension. */
@@ -242,14 +235,14 @@ internal class IssueFilterBar(
         dropDownLink(name, { selected()?.let(display) ?: IssueHubBundle["filter.any"] }) { host ->
             val group = DefaultActionGroup()
             if (includeAny) {
-                group.add(toggle(IssueHubBundle["filter.any"], { selected() == null }, keepOpen = false) { onSelect(null) })
+                group.add(toggleAction(IssueHubBundle["filter.any"], { selected() == null }, keepOpen = false) { onSelect(null) })
             }
             choices().forEach { choice ->
                 group.add(
-                    toggle(choice.text, { selected() == choice.value }, keepOpen = false) { onSelect(choice.value) },
+                    toggleAction(choice.text, { selected() == choice.value }, keepOpen = false) { onSelect(choice.value) },
                 )
             }
-            popup(name, group, host)
+            actionPopup(name, group, host)
         }
 
     /** Wires a link so its text tracks [value] whenever the query changes. */
@@ -261,40 +254,6 @@ internal class IssueFilterBar(
         val link = DropDownLink(name, popupBuilder)
         linkUpdaters += { link.text = IssueHubBundle["filter.chip", name, value()] }
         return link
-    }
-
-    private fun popup(
-        title: String,
-        group: ActionGroup,
-        host: JComponent,
-    ): JBPopup =
-        JBPopupFactory.getInstance().createActionGroupPopup(
-            title,
-            group,
-            DataManager.getInstance().getDataContext(host),
-            JBPopupFactory.ActionSelectionAid.SPEEDSEARCH,
-            true,
-        )
-
-    private fun toggle(
-        text: String,
-        selected: () -> Boolean,
-        keepOpen: Boolean = true,
-        onToggle: () -> Unit,
-    ) = object : DumbAwareToggleAction(text) {
-        init {
-            templatePresentation.keepPopupOnPerform =
-                if (keepOpen) KeepPopupOnPerform.Always else KeepPopupOnPerform.Never
-        }
-
-        override fun getActionUpdateThread() = ActionUpdateThread.EDT
-
-        override fun isSelected(e: AnActionEvent) = selected()
-
-        override fun setSelected(
-            e: AnActionEvent,
-            state: Boolean,
-        ) = onToggle()
     }
 
     private fun labelsText(): String =
