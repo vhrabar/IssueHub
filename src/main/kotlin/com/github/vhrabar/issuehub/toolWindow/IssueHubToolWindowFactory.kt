@@ -276,25 +276,7 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
             return actions
         }
 
-        /** The provider that may file an issue for this project now, or null when there is none. */
-        private fun issueWriter(): IssueWriter? {
-            val writer = IssueProvider.firstApplicable(project) as? IssueWriter ?: return null
-            return writer.takeIf { it.canWrite(project) != WriteAccess.DENIED }
-        }
-
-        /**
-         * Files an issue, then opens it and lists it, if the list's filters take it, where its sort order
-         * puts it; anything else is left to the next reload.
-         */
-        private fun createIssue() {
-            val writer = issueWriter() ?: return
-            val dialog = NewIssueDialog(project, writer, shownOptions())
-            if (!dialog.showAndGet()) return
-            val update = dialog.created ?: return
-            // Opened first, so the new tab hears about the fields the tracker skipped.
-            IssueVirtualFile.open(project, update.issue)
-            project.messageBus.syncPublisher(IssueChangeListener.TOPIC).issueChanged(update)
-        }
+        private fun createIssue() = fileNewIssue(project, options = shownOptions())
 
         /** Reloads on the way back: the accounts page is where a token is added or dropped. */
         private fun openAccountSettings() {
@@ -426,7 +408,7 @@ class IssueHubToolWindowFactory : ToolWindowFactory {
             lastAttemptAt = Instant.now()
             val provider = IssueProvider.firstApplicable(project)
             showSource(provider)
-            newIssueButton.isVisible = issueWriter() != null
+            newIssueButton.isVisible = writableIssueWriter(project) != null
             if (provider == null) {
                 showStatus(
                     IssueHubBundle["toolWindow.noProvider"],

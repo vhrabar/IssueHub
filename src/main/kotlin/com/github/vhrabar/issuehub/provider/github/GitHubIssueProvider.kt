@@ -37,6 +37,8 @@ import com.github.vhrabar.issuehub.settings.IssueHubProjectSettings
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.project.Project
 import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.collections.map
 
@@ -425,6 +427,25 @@ class GitHubIssueProvider :
         }
     }
 
+    /**
+     * `HOST/owner/name/blob/<commit>/<path>#L<a>-L<b>`. A commit, not a branch, so the link keeps
+     * pointing at these lines after the file changes.
+     */
+    override fun permalink(
+        project: Project,
+        remoteUrls: List<String>,
+        commit: String,
+        path: String,
+        lines: IntRange,
+    ): String? =
+        blobUrl(
+            remoteUrls,
+            IssueHubAccounts.getInstance().accountsFor(identifier).map { it.serverUrl },
+            commit,
+            path,
+            lines,
+        )
+
     override suspend fun addComment(
         project: Project,
         issue: Issue,
@@ -595,6 +616,27 @@ class GitHubIssueProvider :
             repo: RepoCoordinates,
             accounts: List<IssueHubAccount>,
         ): IssueHubAccount? = accounts.firstOrNull { webHost(it.serverUrl) == repo.host }
+
+        /**
+         * The page showing [lines] of [path] at [commit] in the first of [remoteUrls] on GitHub, or on
+         * one of the Enterprise servers in [serverUrls]; null when none of them is.
+         */
+        internal fun blobUrl(
+            remoteUrls: List<String>,
+            serverUrls: List<String>,
+            commit: String,
+            path: String,
+            lines: IntRange,
+        ): String? {
+            val hosts = serverUrls.mapNotNull { webHost(it) }.toSet()
+            val repo = remoteUrls.firstNotNullOfOrNull { RepoDetector.parseGitHubUrl(it, hosts) } ?: return null
+            // The scheme and any port come from the account's server; github.com has none.
+            val site = serverUrls.map { webUrl(it) }.firstOrNull { webHost(it) == repo.host } ?: "https://${repo.host}"
+            val encodedPath =
+                path.split('/').joinToString("/") { URLEncoder.encode(it, StandardCharsets.UTF_8).replace("+", "%20") }
+            val anchor = if (lines.first == lines.last) "L${lines.first}" else "L${lines.first}-L${lines.last}"
+            return "$site/${repo.owner}/${repo.name}/blob/$commit/$encodedPath#$anchor"
+        }
 
         /** The host a remote URL would name for [serverUrl]: `github.com` for `api.github.com`. */
         internal fun webHost(serverUrl: String): String? = runCatching { URI(webUrl(serverUrl)).host?.lowercase() }.getOrNull()

@@ -42,6 +42,19 @@ interface IssueWriter {
         markdown: String,
     ): String = throw UnsupportedOperationException("This tracker can't preview Markdown.")
 
+    /**
+     * The web address of [lines] (counted from 1) of the file at [path] in [commit], in whichever of
+     * [remoteUrls] this tracker hosts; null when none of them is. [path] is relative to the
+     * repository's root, with `/` between folders.
+     */
+    fun permalink(
+        project: Project,
+        remoteUrls: List<String>,
+        commit: String,
+        path: String,
+        lines: IntRange,
+    ): String? = null
+
     /** Posts [body], Markdown source, and returns the comment as the tracker stored it. */
     suspend fun addComment(
         project: Project,
